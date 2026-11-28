@@ -8,6 +8,7 @@
  * MainFrameUpdate (0x0040E390) to MTKView 60 Hz frame callbacks.
  */
 
+#include "mbaa_recomp/cccaster_lobby.h"
 #include "mbaa_recomp/cpu_context.h"
 #include "mbaa_recomp/guest_memory.h"
 #include "mbaa_recomp/hle_input.h"
@@ -38,11 +39,51 @@ enum class NetplayConnState : uint8_t {
 
 struct NetplayConfig {
     std::string peer_ip;
-    uint16_t    port          = 3939u; // 0 = ephemeral OS port when hosting
+    uint16_t    port            = 3939u; // 0 = ephemeral OS port when hosting
+    uint16_t    local_bind_port = 0u;    // Non-zero = prefer binding this UDP port when Joining
+    std::string player_name     = "iOS";
+    int         delay_frames    = -1;    // -1 = Auto from RTT; 0..254 = fixed
+    int         max_rollback    = 4;     // 0..15 (CCCaster config.ini defaultRollback=4)
+    bool        training_mode   = false;
+};
+
+struct LobbyConfig {
+    std::string server_host   = kCccasterDefaultLobbyHost;
+    uint16_t    server_port   = kCccasterDefaultLobbyPort;
     std::string player_name   = "iOS";
-    int         delay_frames  = -1;    // -1 = Auto from RTT; 0..254 = fixed
-    int         max_rollback  = 4;     // 0..15 (CCCaster config.ini defaultRollback=4)
+    std::string room_code;
+    bool        is_private    = true;
+    int         delay_frames  = -1; // -1 = Auto from RTT; 0..254 = fixed
+    int         max_rollback  = 4;  // 0..15
     bool        training_mode = false;
+};
+
+struct LobbyStatus {
+    LobbyConnState                state          = LobbyConnState::Disconnected;
+    bool                          connected      = false;
+    bool                          in_room        = false;
+    bool                          is_private     = true;
+    bool                          is_hosting     = false;
+    bool                          match_active    = false;
+    bool                          match_connected = false;
+    bool                          in_match        = false;
+    uint16_t                      local_match_port = kCccasterLobbyMatchPort;
+    std::string                   server_addr;
+    std::string                   room_code;
+    std::string                   player_name;
+    std::string                   opponent_name;
+    std::string                   opponent_addr;
+    std::vector<LobbyPlayerEntry> players;
+    std::vector<LobbyPublicRoom>  public_rooms;
+    double                        ping_ms        = 0.0;
+    double                        one_way_ms     = 0.0;
+    int                           delay_frames   = 0;
+    int                           max_rollback   = 4;
+    uint32_t                      current_frame  = 0u;
+    uint32_t                      rollback_count = 0u;
+    uint32_t                      desync_count   = 0u;
+    std::string                   state_label;
+    std::string                   last_error;
 };
 
 struct NetplayStatus {
@@ -103,6 +144,17 @@ public:
     void stop_netplay();
     [[nodiscard]] NetplayStatus netplay_status() const;
     [[nodiscard]] static std::string get_local_ipv4();
+
+    /// CCCaster v3.1 Server Lobby (create/join by room code + public rooms + match launch).
+    bool lobby_create_room(const LobbyConfig& config);
+    bool lobby_join_room(const LobbyConfig& config);
+    bool lobby_refresh_public_rooms(const std::string& server_host, uint16_t server_port);
+    bool lobby_host_match();
+    void lobby_stop_hosting();
+    bool lobby_challenge_player(const std::string& player_name, const std::string& addr_port);
+    void lobby_leave_room();
+    void lobby_disconnect();
+    [[nodiscard]] LobbyStatus lobby_status() const;
 
     [[nodiscard]] bool is_initialized() const noexcept;
     [[nodiscard]] bool is_running() const noexcept;

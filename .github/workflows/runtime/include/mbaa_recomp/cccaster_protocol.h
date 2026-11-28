@@ -355,6 +355,7 @@ struct WireSplitMessage {
 struct CccasterSessionConfig {
     std::string peer_ip;
     uint16_t    port           = kCccasterDefaultPort; // 0 = ephemeral OS port when hosting
+    uint16_t    local_bind_port = 0u;                  // Non-zero = prefer binding this UDP port when Joining
     std::string player_name    = "iOS";
     int         delay_frames   = -1;                   // -1 = Auto from RTT; 0..254 = fixed
     int         max_rollback   = kCccasterDefaultRollback; // 0..15
@@ -416,6 +417,13 @@ public:
     bool start_host(const CccasterSessionConfig& config);
     bool start_join(const CccasterSessionConfig& config);
     bool start_spectate(const CccasterSessionConfig& config);
+    /// Registers a peer endpoint for outbound UDP NAT hole-punching while Listening/Connecting.
+    void add_punch_peer(const std::string& ip, uint16_t port);
+    /// Configures periodic 5-byte UDP probe sent from the match UDP socket to CCCaster Relay (`MatchInfo`).
+    void set_relay_probe(const std::string& relay_ip,
+                         uint16_t relay_port,
+                         const std::vector<uint8_t>& payload);
+    void clear_relay_probe();
     void disconnect();
 
     /// Non-blocking UDP I/O pump, GoBackN resend/timeout tick, and handshake state machine.
