@@ -21,6 +21,7 @@ set(MBAA_RUNTIME_CORE_SOURCES
     runtime/src/rollback_hooks.cpp
     runtime/src/bcdec_dxt.cpp
     runtime/src/cccaster_protocol.cpp
+    runtime/src/cccaster_lobby.cpp
     runtime/src/netplay_rollback.cpp
 )
 
