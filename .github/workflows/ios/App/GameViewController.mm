@@ -16,28 +16,23 @@
 #include <memory>
 #include <string>
 
-// NSUserDefaults keys for the CCCaster v3.1 netplay form.
-static NSString* const kNetplayDefaultsMode     = @"MBAACCNetplayMode";
-static NSString* const kNetplayDefaultsName     = @"MBAACCNetplayName";
-static NSString* const kNetplayDefaultsIP       = @"MBAACCNetplayPeerIP";
-static NSString* const kNetplayDefaultsPort     = @"MBAACCNetplayPort";
-static NSString* const kNetplayDefaultsDelay    = @"MBAACCNetplayDelay";
-static NSString* const kNetplayDefaultsRollback = @"MBAACCNetplayRollback";
+// NSUserDefaults keys for the CCCaster v3.1 Server Lobby form.
+static NSString* const kLobbyDefaultsServer   = @"MBAACCLobbyServer";
+static NSString* const kLobbyDefaultsName     = @"MBAACCLobbyName";
+static NSString* const kLobbyDefaultsCode     = @"MBAACCLobbyCode";
+static NSString* const kLobbyDefaultsDelay    = @"MBAACCLobbyDelay";
+static NSString* const kLobbyDefaultsRollback = @"MBAACCLobbyRollback";
 
-static const NSInteger kNetplayModeHost     = 0;
-static const NSInteger kNetplayModeJoin     = 1;
-static const NSInteger kNetplayModeSpectate = 2;
+static const int kLobbyUiMaxDelay    = 10;  // UI cap; engine/protocol accept up to 254
+static const int kLobbyUiMaxRollback = 15;  // CCCaster hook.dll cap (0x0f)
+static const NSUInteger kLobbyMaxNameLength = 24;
 
-static const int kNetplayUiMaxDelay    = 10;  // UI cap; engine/protocol accept up to 254
-static const int kNetplayUiMaxRollback = 15;  // CCCaster hook.dll cap (0x0f)
-static const NSUInteger kNetplayMaxNameLength = 24;
-
-static NSString* NetplayNSString(const std::string& s) {
+static NSString* LobbyNSString(const std::string& s) {
     NSString* r = [NSString stringWithUTF8String:s.c_str()];
     return r ?: @"";
 }
 
-static bool NetplayParseInt(NSString* text, long lo, long hi, int* out) {
+static bool LobbyParseInt(NSString* text, long lo, long hi, int* out) {
     const char* p = text.UTF8String;
     if (!p || *p == '\0') return false;
     errno = 0;
@@ -48,25 +43,46 @@ static bool NetplayParseInt(NSString* text, long lo, long hi, int* out) {
     return true;
 }
 
-static bool NetplayIsValidIPv4(NSString* text) {
-    const char* p = text.UTF8String;
-    if (!p) return false;
-    struct in_addr addr;
-    return inet_pton(AF_INET, p, &addr) == 1;
+static bool LobbyParseServerHostPort(NSString* text, std::string& outHost, uint16_t& outPort) {
+    NSString* trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        outHost = mbaa_recomp::kCccasterDefaultLobbyHost;
+        outPort = mbaa_recomp::kCccasterDefaultLobbyPort;
+        return true;
+    }
+    NSArray<NSString*>* parts = [trimmed componentsSeparatedByString:@":"];
+    if (parts.count == 1) {
+        outHost = parts[0].UTF8String ? parts[0].UTF8String : "";
+        outPort = mbaa_recomp::kCccasterDefaultLobbyPort;
+        return !outHost.empty();
+    }
+    if (parts.count == 2) {
+        int port = 0;
+        if (!LobbyParseInt(parts[1], 1, 65535, &port)) return false;
+        NSString* h = [parts[0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (h.length == 0) return false;
+        outHost = h.UTF8String ? h.UTF8String : "";
+        outPort = (uint16_t)port;
+        return !outHost.empty();
+    }
+    return false;
 }
 
-static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
-    if (!st.state_label.empty()) return NetplayNSString(st.state_label);
+static NSString* LobbyStateName(const mbaa_recomp::LobbyStatus& st) {
+    if (!st.state_label.empty()) return LobbyNSString(st.state_label);
     switch (st.state) {
-        case mbaa_recomp::NetplayConnState::Offline:     return @"Offline";
-        case mbaa_recomp::NetplayConnState::Listening:   return @"Listening";
-        case mbaa_recomp::NetplayConnState::Connecting:  return @"Connecting";
-        case mbaa_recomp::NetplayConnState::Handshaking: return @"Handshaking";
-        case mbaa_recomp::NetplayConnState::Connected:   return @"Connected";
-        case mbaa_recomp::NetplayConnState::InGame:      return @"In game";
-        case mbaa_recomp::NetplayConnState::Error:       return @"Error";
+        case mbaa_recomp::LobbyConnState::Disconnected: return @"Offline";
+        case mbaa_recomp::LobbyConnState::Connecting:   return @"Connecting to lobby...";
+        case mbaa_recomp::LobbyConnState::Connected:    return @"Connected";
+        case mbaa_recomp::LobbyConnState::CreatingRoom: return @"Creating room...";
+        case mbaa_recomp::LobbyConnState::JoiningRoom:  return @"Joining room...";
+        case mbaa_recomp::LobbyConnState::InRoom:       return @"In Room";
+        case mbaa_recomp::LobbyConnState::WaitingHost:  return @"Hosting in room";
+        case mbaa_recomp::LobbyConnState::Challenging:  return @"Challenging...";
+        case mbaa_recomp::LobbyConnState::InMatch:      return @"In Match";
+        case mbaa_recomp::LobbyConnState::Error:        return @"Error";
     }
-    return @"Unknown";
+    return @"Offline";
 }
 
 @interface GameViewController () <TouchOverlayViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
@@ -79,22 +95,32 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
 @property (nonatomic, strong) UITextView* pauseDebugTextView;
 @property (nonatomic, strong) UIButton* debugCopyButton;
 
-// CCCaster v3.1 netplay panel + HUD
-@property (nonatomic, strong) UIView* netplayPanelView;
-@property (nonatomic, strong) UIScrollView* netplayScrollView;
-@property (nonatomic, strong) UISegmentedControl* netplayModeControl;
-@property (nonatomic, strong) UIButton* netplayLocalIPButton;
-@property (nonatomic, strong) UIView* netplayIPContainer;
-@property (nonatomic, strong) UITextField* netplayIPField;
-@property (nonatomic, strong) UITextField* netplayPortField;
-@property (nonatomic, strong) UITextField* netplayNameField;
-@property (nonatomic, strong) UITextField* netplayDelayField;
-@property (nonatomic, strong) UITextField* netplayRollbackField;
-@property (nonatomic, strong) UITextView* netplayStatusTextView;
-@property (nonatomic, strong) UIButton* netplayPrimaryButton;
-@property (nonatomic, strong) UIButton* netplayDisconnectButton;
-@property (nonatomic, strong) UILabel* netplayHudLabel;
-@property (nonatomic, strong) NSTimer* netplayRefreshTimer;
+// CCCaster v3.1 Server Lobby panel + HUD
+@property (nonatomic, strong) UIView* lobbyPanelView;
+@property (nonatomic, strong) UIScrollView* lobbyScrollView;
+@property (nonatomic, strong) UITextField* lobbyServerField;
+@property (nonatomic, strong) UITextField* lobbyNameField;
+@property (nonatomic, strong) UITextField* lobbyDelayField;
+@property (nonatomic, strong) UITextField* lobbyRollbackField;
+
+@property (nonatomic, strong) UIStackView* lobbyEntrySection;
+@property (nonatomic, strong) UITextField* lobbyCodeField;
+@property (nonatomic, strong) UIButton* lobbyCreatePrivateButton;
+@property (nonatomic, strong) UIButton* lobbyCreatePublicButton;
+@property (nonatomic, strong) UIButton* lobbyJoinCodeButton;
+@property (nonatomic, strong) UIButton* lobbyRefreshPublicButton;
+@property (nonatomic, strong) UIStackView* lobbyPublicRoomsStack;
+
+@property (nonatomic, strong) UIStackView* lobbyRoomSection;
+@property (nonatomic, strong) UILabel* lobbyRoomCodeLabel;
+@property (nonatomic, strong) UIButton* lobbyCopyCodeButton;
+@property (nonatomic, strong) UIButton* lobbyHostMatchButton;
+@property (nonatomic, strong) UIButton* lobbyLeaveRoomButton;
+@property (nonatomic, strong) UIStackView* lobbyPlayersStack;
+
+@property (nonatomic, strong) UITextView* lobbyStatusTextView;
+@property (nonatomic, strong) UILabel* lobbyHudLabel;
+@property (nonatomic, strong) NSTimer* lobbyRefreshTimer;
 
 @property (nonatomic, assign) BOOL assetsReady;
 @property (nonatomic, assign) BOOL engineStarted;
@@ -106,8 +132,11 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
 
 @implementation GameViewController {
     std::unique_ptr<mbaa_recomp::RuntimeEngine> _engine;
-    NSString* _netplayFormMessage;      // last validation / start error shown in the panel
-    NSString* _netplayCachedLocalIPv4;  // refreshed on panel open / mode change (getifaddrs is not per-tick)
+    NSString* _lobbyFormMessage;
+    NSString* _lastPublicRoomsSignature;
+    NSString* _lastPlayersSignature;
+    NSMutableArray<NSString*>* _publicRoomCodes;
+    NSMutableArray<NSDictionary<NSString*, NSString*>*>* _roomPlayerTargets;
 }
 
 #pragma mark - Lifecycle & iOS Hardware Policy (iPhone SE 2020)
@@ -119,7 +148,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     [self setupMetalView];
     [self setupTouchOverlay];
     [self setupPauseOverlay];
-    [self setupNetplayUI];
+    [self setupLobbyUI];
     [self setupOnboardingView];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -132,7 +161,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [_netplayRefreshTimer invalidate];
+    [_lobbyRefreshTimer invalidate];
     [self shutdownEngine];
 }
 
@@ -171,15 +200,15 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
 }
 
 - (void)shutdownEngine {
-    [_netplayRefreshTimer invalidate];
-    _netplayRefreshTimer = nil;
+    [_lobbyRefreshTimer invalidate];
+    _lobbyRefreshTimer = nil;
     if (_engine && _engineStarted) {
-        _engine->stop_netplay();
+        _engine->lobby_disconnect();
         _engine->shutdown();
         _engineStarted = NO;
     }
     _engine.reset();
-    _netplayHudLabel.hidden = YES;
+    _lobbyHudLabel.hidden = YES;
 }
 
 #pragma mark - Metal View & 4:3 Viewport (1000x750 centered in 1334x750)
@@ -484,16 +513,16 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     [trimBtn addTarget:self action:@selector(onTrimMemoryTapped) forControlEvents:UIControlEventTouchUpInside];
     [card addArrangedSubview:trimBtn];
 
-    UIButton* netplayBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration* netplayCfg = [UIButtonConfiguration filledButtonConfiguration];
-    netplayCfg.title = @"Online Netplay (CCCaster v3.1)";
-    netplayCfg.baseBackgroundColor = [UIColor colorWithRed:0.50 green:0.28 blue:0.78 alpha:1.0];
-    netplayCfg.baseForegroundColor = [UIColor whiteColor];
-    netplayCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
-    netplayCfg.contentInsets = NSDirectionalEdgeInsetsMake(8, 14, 8, 14);
-    netplayBtn.configuration = netplayCfg;
-    [netplayBtn addTarget:self action:@selector(onNetplayButtonTapped) forControlEvents:UIControlEventTouchUpInside];
-    [card addArrangedSubview:netplayBtn];
+    UIButton* lobbyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration* lobbyCfg = [UIButtonConfiguration filledButtonConfiguration];
+    lobbyCfg.title = @"Server Lobby (CCCaster v3.1)";
+    lobbyCfg.baseBackgroundColor = [UIColor colorWithRed:0.50 green:0.28 blue:0.78 alpha:1.0];
+    lobbyCfg.baseForegroundColor = [UIColor whiteColor];
+    lobbyCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    lobbyCfg.contentInsets = NSDirectionalEdgeInsetsMake(8, 14, 8, 14);
+    lobbyBtn.configuration = lobbyCfg;
+    [lobbyBtn addTarget:self action:@selector(onLobbyButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [card addArrangedSubview:lobbyBtn];
 
     [self.view addSubview:_pauseOverlayView];
 }
@@ -525,7 +554,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
 }
 
 - (void)onResumeTapped {
-    [self closeNetplayPanel];
+    [self closeLobbyPanel];
     _pausedByUser = NO;
     _pauseOverlayView.hidden = YES;
     self.metalView.paused = (_pausedBySystem || !_assetsReady);
@@ -538,15 +567,15 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     }
 }
 
-#pragma mark - Online Netplay (CCCaster v3.1) Panel & HUD
+#pragma mark - Server Lobby (CCCaster v3.1) Panel & HUD
 
-- (UIColor*)netplayFieldBackgroundColor {
+- (UIColor*)lobbyFieldBackgroundColor {
     return [UIColor colorWithWhite:0.22 alpha:1.0];
 }
 
-- (UITextField*)makeNetplayFieldWithText:(NSString*)text
-                             placeholder:(NSString*)placeholder
-                                keyboard:(UIKeyboardType)keyboard {
+- (UITextField*)makeLobbyFieldWithText:(NSString*)text
+                           placeholder:(NSString*)placeholder
+                              keyboard:(UIKeyboardType)keyboard {
     UITextField* field = [[UITextField alloc] init];
     field.text = text;
     field.attributedPlaceholder = [[NSAttributedString alloc]
@@ -554,7 +583,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
             attributes:@{ NSForegroundColorAttributeName : [UIColor colorWithWhite:1.0 alpha:0.35] }];
     field.font = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightRegular];
     field.textColor = [UIColor whiteColor];
-    field.backgroundColor = [self netplayFieldBackgroundColor];
+    field.backgroundColor = [self lobbyFieldBackgroundColor];
     field.layer.cornerRadius = 6.0;
     field.borderStyle = UITextBorderStyleNone;
     field.keyboardType = keyboard;
@@ -571,7 +600,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     return field;
 }
 
-- (UIStackView*)wrapNetplayField:(UITextField*)field caption:(NSString*)caption {
+- (UIStackView*)wrapLobbyField:(UITextField*)field caption:(NSString*)caption {
     UILabel* cap = [[UILabel alloc] init];
     cap.text = caption;
     cap.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
@@ -582,7 +611,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     return v;
 }
 
-- (UIButton*)makeNetplayActionButtonWithTitle:(NSString*)title color:(UIColor*)color action:(SEL)action {
+- (UIButton*)makeLobbyActionButtonWithTitle:(NSString*)title color:(UIColor*)color action:(SEL)action {
     UIButton* btn = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration* cfg = [UIButtonConfiguration filledButtonConfiguration];
     cfg.title = title;
@@ -592,7 +621,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     cfg.contentInsets = NSDirectionalEdgeInsetsMake(7, 8, 7, 8);
     cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id>*(NSDictionary<NSAttributedStringKey, id>* attrs) {
         NSMutableDictionary<NSAttributedStringKey, id>* out = [NSMutableDictionary dictionaryWithDictionary:attrs];
-        out[NSFontAttributeName] = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        out[NSFontAttributeName] = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
         return out;
     };
     btn.configuration = cfg;
@@ -600,52 +629,57 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     return btn;
 }
 
-- (void)setupNetplayUI {
-    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-    mbaa_recomp::NetplayConfig base{};
+- (void)setupLobbyUI {
+    _publicRoomCodes = [NSMutableArray array];
+    _roomPlayerTargets = [NSMutableArray array];
+    _lastPublicRoomsSignature = nil;
+    _lastPlayersSignature = nil;
 
-    NSString* savedName = [defaults stringForKey:kNetplayDefaultsName];
-    if (savedName.length == 0) savedName = NetplayNSString(base.player_name);
-    NSString* savedIP = [defaults stringForKey:kNetplayDefaultsIP] ?: @"";
-    NSString* savedPort = [defaults stringForKey:kNetplayDefaultsPort];
-    if (savedPort.length == 0) savedPort = [NSString stringWithFormat:@"%u", (unsigned)base.port];
-    NSString* savedDelay = [defaults stringForKey:kNetplayDefaultsDelay];
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    mbaa_recomp::LobbyConfig base{};
+
+    NSString* defaultServer = [NSString stringWithFormat:@"%s:%u",
+        mbaa_recomp::kCccasterDefaultLobbyHost, (unsigned)mbaa_recomp::kCccasterDefaultLobbyPort];
+    NSString* savedServer = [defaults stringForKey:kLobbyDefaultsServer];
+    if (savedServer.length == 0) savedServer = defaultServer;
+    NSString* savedName = [defaults stringForKey:kLobbyDefaultsName];
+    if (savedName.length == 0) savedName = LobbyNSString(base.player_name);
+    NSString* savedCode = [defaults stringForKey:kLobbyDefaultsCode] ?: @"";
+    NSString* savedDelay = [defaults stringForKey:kLobbyDefaultsDelay];
     if (savedDelay.length == 0) savedDelay = @"Auto";
-    NSString* savedRollback = [defaults stringForKey:kNetplayDefaultsRollback];
+    NSString* savedRollback = [defaults stringForKey:kLobbyDefaultsRollback];
     if (savedRollback.length == 0) savedRollback = [NSString stringWithFormat:@"%d", base.max_rollback];
-    NSInteger savedMode = [defaults integerForKey:kNetplayDefaultsMode];
-    if (savedMode < kNetplayModeHost || savedMode > kNetplayModeSpectate) savedMode = kNetplayModeHost;
 
     // --- Live HUD pill (top-center, hidden while offline, never intercepts touches) ---
-    _netplayHudLabel = [[UILabel alloc] init];
-    _netplayHudLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _netplayHudLabel.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightSemibold];
-    _netplayHudLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
-    _netplayHudLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.52];
-    _netplayHudLabel.textAlignment = NSTextAlignmentCenter;
-    _netplayHudLabel.layer.cornerRadius = 8.0;
-    _netplayHudLabel.layer.masksToBounds = YES;
-    _netplayHudLabel.userInteractionEnabled = NO;
-    _netplayHudLabel.hidden = YES;
-    [self.view addSubview:_netplayHudLabel];
+    _lobbyHudLabel = [[UILabel alloc] init];
+    _lobbyHudLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _lobbyHudLabel.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightSemibold];
+    _lobbyHudLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    _lobbyHudLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.52];
+    _lobbyHudLabel.textAlignment = NSTextAlignmentCenter;
+    _lobbyHudLabel.layer.cornerRadius = 8.0;
+    _lobbyHudLabel.layer.masksToBounds = YES;
+    _lobbyHudLabel.userInteractionEnabled = NO;
+    _lobbyHudLabel.hidden = YES;
+    [self.view addSubview:_lobbyHudLabel];
     [NSLayoutConstraint activateConstraints:@[
-        [_netplayHudLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [_netplayHudLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:2.0],
-        [_netplayHudLabel.heightAnchor constraintEqualToConstant:17.0],
+        [_lobbyHudLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [_lobbyHudLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:2.0],
+        [_lobbyHudLabel.heightAnchor constraintEqualToConstant:17.0],
     ]];
 
-    // --- Panel: dim backdrop + compact card with a scrollable form ---
-    _netplayPanelView = [[UIView alloc] initWithFrame:self.view.bounds];
-    _netplayPanelView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _netplayPanelView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.72];
-    _netplayPanelView.hidden = YES;
-    [self.view addSubview:_netplayPanelView];
+    // --- Panel: dim backdrop + compact scrollable card ---
+    _lobbyPanelView = [[UIView alloc] initWithFrame:self.view.bounds];
+    _lobbyPanelView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _lobbyPanelView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.74];
+    _lobbyPanelView.hidden = YES;
+    [self.view addSubview:_lobbyPanelView];
 
     UITapGestureRecognizer* backgroundTap =
-        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onNetplayBackgroundTapped)];
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onLobbyBackgroundTapped)];
     backgroundTap.cancelsTouchesInView = NO;
     backgroundTap.delegate = self;
-    [_netplayPanelView addGestureRecognizer:backgroundTap];
+    [_lobbyPanelView addGestureRecognizer:backgroundTap];
 
     UIView* card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -653,24 +687,24 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
     card.layer.cornerRadius = 14.0;
     card.layer.masksToBounds = YES;
     card.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    [_netplayPanelView addSubview:card];
+    [_lobbyPanelView addSubview:card];
 
-    UILayoutGuide* safe = _netplayPanelView.safeAreaLayoutGuide;
-    NSLayoutConstraint* preferredHeight = [card.heightAnchor constraintEqualToConstant:330.0];
+    UILayoutGuide* safe = _lobbyPanelView.safeAreaLayoutGuide;
+    NSLayoutConstraint* preferredHeight = [card.heightAnchor constraintEqualToConstant:340.0];
     preferredHeight.priority = 750;
-    NSLayoutConstraint* preferredWidth = [card.widthAnchor constraintEqualToConstant:520.0];
+    NSLayoutConstraint* preferredWidth = [card.widthAnchor constraintEqualToConstant:540.0];
     preferredWidth.priority = 750;
-    NSLayoutConstraint* preferredCenterY = [card.centerYAnchor constraintEqualToAnchor:_netplayPanelView.centerYAnchor];
+    NSLayoutConstraint* preferredCenterY = [card.centerYAnchor constraintEqualToAnchor:_lobbyPanelView.centerYAnchor];
     preferredCenterY.priority = 500;
     [NSLayoutConstraint activateConstraints:@[
-        [card.centerXAnchor constraintEqualToAnchor:_netplayPanelView.centerXAnchor],
+        [card.centerXAnchor constraintEqualToAnchor:_lobbyPanelView.centerXAnchor],
         preferredWidth,
-        [card.widthAnchor constraintLessThanOrEqualToConstant:520.0],
+        [card.widthAnchor constraintLessThanOrEqualToConstant:540.0],
         [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:12.0],
         [card.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-12.0],
         [card.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:6.0],
         [card.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-6.0],
-        // Keep the card above the software keyboard (iPhone SE landscape: ~half the screen).
+        // Keep the card clear of the software keyboard (iPhone SE landscape).
         [card.bottomAnchor constraintLessThanOrEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor constant:-6.0],
         preferredHeight,
         preferredCenterY,
@@ -678,190 +712,221 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
 
     UILabel* title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.text = @"Online Netplay (CCCaster v3.1)";
+    title.text = @"Server Lobby (CCCaster v3.1)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightBold];
     [card addSubview:title];
 
-    _netplayScrollView = [[UIScrollView alloc] init];
-    _netplayScrollView.translatesAutoresizingMaskIntoConstraints = NO;
-    _netplayScrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
-    _netplayScrollView.alwaysBounceVertical = YES;
-    [card addSubview:_netplayScrollView];
+    UIButton* headerCloseBtn = [self makeLobbyActionButtonWithTitle:@"Close / Đóng"
+                                                             color:[UIColor colorWithWhite:0.28 alpha:1.0]
+                                                            action:@selector(onLobbyCloseTapped)];
+    headerCloseBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:headerCloseBtn];
+
+    _lobbyScrollView = [[UIScrollView alloc] init];
+    _lobbyScrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    _lobbyScrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    _lobbyScrollView.alwaysBounceVertical = YES;
+    [card addSubview:_lobbyScrollView];
 
     [NSLayoutConstraint activateConstraints:@[
         [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:10.0],
         [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14.0],
-        [title.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14.0],
-        [_netplayScrollView.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:6.0],
-        [_netplayScrollView.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-        [_netplayScrollView.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-        [_netplayScrollView.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+        [headerCloseBtn.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [headerCloseBtn.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12.0],
+        [title.trailingAnchor constraintLessThanOrEqualToAnchor:headerCloseBtn.leadingAnchor constant:-8.0],
+        [_lobbyScrollView.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:8.0],
+        [_lobbyScrollView.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [_lobbyScrollView.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [_lobbyScrollView.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
     ]];
 
     UIStackView* form = [[UIStackView alloc] init];
     form.axis = UILayoutConstraintAxisVertical;
     form.spacing = 8.0;
     form.translatesAutoresizingMaskIntoConstraints = NO;
-    [_netplayScrollView addSubview:form];
+    [_lobbyScrollView addSubview:form];
     [NSLayoutConstraint activateConstraints:@[
-        [form.topAnchor constraintEqualToAnchor:_netplayScrollView.contentLayoutGuide.topAnchor constant:2.0],
-        [form.bottomAnchor constraintEqualToAnchor:_netplayScrollView.contentLayoutGuide.bottomAnchor constant:-12.0],
-        [form.leadingAnchor constraintEqualToAnchor:_netplayScrollView.frameLayoutGuide.leadingAnchor constant:14.0],
-        [form.trailingAnchor constraintEqualToAnchor:_netplayScrollView.frameLayoutGuide.trailingAnchor constant:-14.0],
+        [form.topAnchor constraintEqualToAnchor:_lobbyScrollView.contentLayoutGuide.topAnchor constant:2.0],
+        [form.bottomAnchor constraintEqualToAnchor:_lobbyScrollView.contentLayoutGuide.bottomAnchor constant:-12.0],
+        [form.leadingAnchor constraintEqualToAnchor:_lobbyScrollView.frameLayoutGuide.leadingAnchor constant:14.0],
+        [form.trailingAnchor constraintEqualToAnchor:_lobbyScrollView.frameLayoutGuide.trailingAnchor constant:-14.0],
     ]];
 
-    // Mode: Host / Join / Spectate
-    _netplayModeControl = [[UISegmentedControl alloc] initWithItems:@[ @"Host", @"Join", @"Spectate" ]];
-    _netplayModeControl.selectedSegmentIndex = savedMode;
-    _netplayModeControl.selectedSegmentTintColor = [UIColor colorWithRed:0.50 green:0.28 blue:0.78 alpha:1.0];
-    NSDictionary* segAttrs = @{ NSForegroundColorAttributeName : [UIColor whiteColor],
-                                NSFontAttributeName : [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold] };
-    [_netplayModeControl setTitleTextAttributes:segAttrs forState:UIControlStateNormal];
-    [_netplayModeControl setTitleTextAttributes:segAttrs forState:UIControlStateSelected];
-    [_netplayModeControl addTarget:self action:@selector(onNetplayModeChanged) forControlEvents:UIControlEventValueChanged];
-    [_netplayModeControl.heightAnchor constraintEqualToConstant:30.0].active = YES;
-    [form addArrangedSubview:_netplayModeControl];
-
-    // Host-only: local IPv4 (LAN / Tailscale / ZeroTier) — tap copies "ip:port"
-    _netplayLocalIPButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration* localCfg = [UIButtonConfiguration plainButtonConfiguration];
-    localCfg.title = @"Local IPv4: ...";
-    localCfg.baseForegroundColor = [UIColor colorWithRed:0.62 green:0.86 blue:1.0 alpha:1.0];
-    localCfg.contentInsets = NSDirectionalEdgeInsetsMake(2, 0, 2, 0);
-    localCfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id>*(NSDictionary<NSAttributedStringKey, id>* attrs) {
-        NSMutableDictionary<NSAttributedStringKey, id>* out = [NSMutableDictionary dictionaryWithDictionary:attrs];
-        out[NSFontAttributeName] = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightMedium];
-        return out;
-    };
-    _netplayLocalIPButton.configuration = localCfg;
-    _netplayLocalIPButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-    [_netplayLocalIPButton addTarget:self action:@selector(onNetplayCopyAddressTapped) forControlEvents:UIControlEventTouchUpInside];
-    [form addArrangedSubview:_netplayLocalIPButton];
-
-    // Row 1: IP Address (hidden in Host mode) | Port
-    _netplayIPField = [self makeNetplayFieldWithText:savedIP placeholder:@"192.168.1.20 or 100.x.y.z"
+    // Settings row: Name | Server | Delay | Rollback
+    _lobbyNameField = [self makeLobbyFieldWithText:savedName placeholder:@"Name" keyboard:UIKeyboardTypeDefault];
+    _lobbyServerField = [self makeLobbyFieldWithText:savedServer placeholder:defaultServer
                                             keyboard:UIKeyboardTypeNumbersAndPunctuation];
-    _netplayPortField = [self makeNetplayFieldWithText:savedPort placeholder:@"Port"
+    _lobbyDelayField = [self makeLobbyFieldWithText:savedDelay placeholder:@"Auto" keyboard:UIKeyboardTypeDefault];
+    _lobbyRollbackField = [self makeLobbyFieldWithText:savedRollback placeholder:@"0-15"
                                               keyboard:UIKeyboardTypeNumbersAndPunctuation];
-    _netplayIPContainer = [self wrapNetplayField:_netplayIPField caption:@"IP ADDRESS"];
-    UIStackView* portContainer = [self wrapNetplayField:_netplayPortField caption:@"PORT"];
-    [portContainer.widthAnchor constraintEqualToConstant:84.0].active = YES;
-    [_netplayIPContainer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView* row1 = [[UIStackView alloc] initWithArrangedSubviews:@[ _netplayIPContainer, portContainer ]];
-    row1.axis = UILayoutConstraintAxisHorizontal;
-    row1.spacing = 8.0;
-    row1.alignment = UIStackViewAlignmentTop;
-    [form addArrangedSubview:row1];
 
-    // Row 2: Name | Delay | Rollback
-    _netplayNameField = [self makeNetplayFieldWithText:savedName placeholder:@"Name" keyboard:UIKeyboardTypeDefault];
-    _netplayDelayField = [self makeNetplayFieldWithText:savedDelay placeholder:@"Auto" keyboard:UIKeyboardTypeDefault];
-    _netplayRollbackField = [self makeNetplayFieldWithText:savedRollback placeholder:@"0-15"
-                                                  keyboard:UIKeyboardTypeNumbersAndPunctuation];
-    UIStackView* nameContainer = [self wrapNetplayField:_netplayNameField caption:@"NAME"];
-    UIStackView* delayContainer = [self wrapNetplayField:_netplayDelayField caption:@"DELAY (AUTO/0-10)"];
-    UIStackView* rollbackContainer = [self wrapNetplayField:_netplayRollbackField caption:@"ROLLBACK (0-15)"];
-    [delayContainer.widthAnchor constraintEqualToConstant:112.0].active = YES;
-    [rollbackContainer.widthAnchor constraintEqualToConstant:104.0].active = YES;
-    [nameContainer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView* row2 = [[UIStackView alloc] initWithArrangedSubviews:@[ nameContainer, delayContainer, rollbackContainer ]];
-    row2.axis = UILayoutConstraintAxisHorizontal;
-    row2.spacing = 8.0;
-    row2.alignment = UIStackViewAlignmentTop;
-    [form addArrangedSubview:row2];
+    UIStackView* nameBox = [self wrapLobbyField:_lobbyNameField caption:@"NAME / TÊN"];
+    UIStackView* serverBox = [self wrapLobbyField:_lobbyServerField caption:@"LOBBY SERVER"];
+    UIStackView* delayBox = [self wrapLobbyField:_lobbyDelayField caption:@"DELAY"];
+    UIStackView* rbBox = [self wrapLobbyField:_lobbyRollbackField caption:@"ROLLBACK"];
+    NSLayoutConstraint* delayW = [delayBox.widthAnchor constraintEqualToConstant:66.0];
+    delayW.priority = UILayoutPriorityDefaultHigh;
+    delayW.active = YES;
+    NSLayoutConstraint* rbW = [rbBox.widthAnchor constraintEqualToConstant:66.0];
+    rbW.priority = UILayoutPriorityDefaultHigh;
+    rbW.active = YES;
+    NSLayoutConstraint* serverW = [serverBox.widthAnchor constraintEqualToConstant:168.0];
+    serverW.priority = UILayoutPriorityDefaultHigh;
+    serverW.active = YES;
+    [nameBox setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView* settingsRow = [[UIStackView alloc] initWithArrangedSubviews:@[ nameBox, serverBox, delayBox, rbBox ]];
+    settingsRow.axis = UILayoutConstraintAxisHorizontal;
+    settingsRow.spacing = 6.0;
+    settingsRow.alignment = UIStackViewAlignmentTop;
+    [form addArrangedSubview:settingsRow];
 
-    // Live status
-    _netplayStatusTextView = [[UITextView alloc] init];
-    _netplayStatusTextView.editable = NO;
-    _netplayStatusTextView.selectable = NO;
-    _netplayStatusTextView.scrollEnabled = NO;
-    _netplayStatusTextView.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
-    _netplayStatusTextView.textColor = [UIColor colorWithRed:0.76 green:0.94 blue:1.0 alpha:1.0];
-    _netplayStatusTextView.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
-    _netplayStatusTextView.layer.cornerRadius = 8.0;
-    _netplayStatusTextView.textContainerInset = UIEdgeInsetsMake(6, 6, 6, 6);
-    _netplayStatusTextView.text = @"State: Offline";
-    [form addArrangedSubview:_netplayStatusTextView];
+    // --- Section A: Create Room or Join by Room Code (!in_room) ---
+    _lobbyEntrySection = [[UIStackView alloc] init];
+    _lobbyEntrySection.axis = UILayoutConstraintAxisVertical;
+    _lobbyEntrySection.spacing = 8.0;
 
-    // Actions: Start Host / Join / Spectate | Disconnect | Close
-    _netplayPrimaryButton = [self makeNetplayActionButtonWithTitle:@"Start Host"
-                                                             color:[UIColor colorWithRed:0.18 green:0.55 blue:0.92 alpha:1.0]
-                                                            action:@selector(onNetplayPrimaryTapped)];
-    _netplayDisconnectButton = [self makeNetplayActionButtonWithTitle:@"Disconnect"
-                                                                color:[UIColor colorWithRed:0.72 green:0.22 blue:0.22 alpha:1.0]
-                                                               action:@selector(onNetplayDisconnectTapped)];
-    UIButton* closeBtn = [self makeNetplayActionButtonWithTitle:@"Close"
-                                                          color:[UIColor colorWithWhite:0.28 alpha:1.0]
-                                                         action:@selector(onNetplayCloseTapped)];
-    UIStackView* actions = [[UIStackView alloc] initWithArrangedSubviews:@[ _netplayPrimaryButton, _netplayDisconnectButton, closeBtn ]];
-    actions.axis = UILayoutConstraintAxisHorizontal;
-    actions.spacing = 8.0;
-    actions.distribution = UIStackViewDistributionFillEqually;
-    [form addArrangedSubview:actions];
+    _lobbyCreatePrivateButton = [self makeLobbyActionButtonWithTitle:@"Create Private / Tạo phòng riêng"
+                                                                color:[UIColor colorWithRed:0.50 green:0.28 blue:0.78 alpha:1.0]
+                                                               action:@selector(onLobbyCreatePrivateTapped)];
+    _lobbyCreatePublicButton = [self makeLobbyActionButtonWithTitle:@"Create Public / Phòng công khai"
+                                                               color:[UIColor colorWithRed:0.18 green:0.55 blue:0.92 alpha:1.0]
+                                                              action:@selector(onLobbyCreatePublicTapped)];
+    UIStackView* createRow = [[UIStackView alloc] initWithArrangedSubviews:@[ _lobbyCreatePrivateButton, _lobbyCreatePublicButton ]];
+    createRow.axis = UILayoutConstraintAxisHorizontal;
+    createRow.spacing = 8.0;
+    createRow.distribution = UIStackViewDistributionFillEqually;
+    [_lobbyEntrySection addArrangedSubview:createRow];
+
+    _lobbyCodeField = [self makeLobbyFieldWithText:savedCode placeholder:@"Code 2-8 chars (e.g. ABC123)"
+                                          keyboard:UIKeyboardTypeASCIICapable];
+    _lobbyCodeField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    UIStackView* codeBox = [self wrapLobbyField:_lobbyCodeField caption:@"ROOM CODE / MÃ PHÒNG"];
+    _lobbyJoinCodeButton = [self makeLobbyActionButtonWithTitle:@"Join Code / Vào phòng"
+                                                           color:[UIColor colorWithRed:0.16 green:0.58 blue:0.36 alpha:1.0]
+                                                          action:@selector(onLobbyJoinCodeTapped)];
+    NSLayoutConstraint* joinW = [_lobbyJoinCodeButton.widthAnchor constraintEqualToConstant:176.0];
+    joinW.priority = UILayoutPriorityDefaultHigh;
+    joinW.active = YES;
+    UIStackView* joinRow = [[UIStackView alloc] initWithArrangedSubviews:@[ codeBox, _lobbyJoinCodeButton ]];
+    joinRow.axis = UILayoutConstraintAxisHorizontal;
+    joinRow.spacing = 8.0;
+    joinRow.alignment = UIStackViewAlignmentBottom;
+    [_lobbyEntrySection addArrangedSubview:joinRow];
+
+    // Public rooms list header + Refresh button
+    UILabel* pubHdr = [[UILabel alloc] init];
+    pubHdr.text = @"PUBLIC ROOMS / PHÒNG CÔNG KHAI";
+    pubHdr.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    pubHdr.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    _lobbyRefreshPublicButton = [self makeLobbyActionButtonWithTitle:@"Refresh / Tìm phòng"
+                                                                color:[UIColor colorWithWhite:0.26 alpha:1.0]
+                                                               action:@selector(onLobbyRefreshPublicTapped)];
+    [_lobbyRefreshPublicButton.widthAnchor constraintEqualToConstant:156.0].active = YES;
+    UIStackView* pubHeaderRow = [[UIStackView alloc] initWithArrangedSubviews:@[ pubHdr, _lobbyRefreshPublicButton ]];
+    pubHeaderRow.axis = UILayoutConstraintAxisHorizontal;
+    pubHeaderRow.spacing = 8.0;
+    pubHeaderRow.alignment = UIStackViewAlignmentCenter;
+    [_lobbyEntrySection addArrangedSubview:pubHeaderRow];
+
+    _lobbyPublicRoomsStack = [[UIStackView alloc] init];
+    _lobbyPublicRoomsStack.axis = UILayoutConstraintAxisVertical;
+    _lobbyPublicRoomsStack.spacing = 4.0;
+    [_lobbyEntrySection addArrangedSubview:_lobbyPublicRoomsStack];
+
+    [form addArrangedSubview:_lobbyEntrySection];
+
+    // --- Section B: Inside Room (Code badge, Host Match, Player list, Leave) ---
+    _lobbyRoomSection = [[UIStackView alloc] init];
+    _lobbyRoomSection.axis = UILayoutConstraintAxisVertical;
+    _lobbyRoomSection.spacing = 8.0;
+    _lobbyRoomSection.hidden = YES;
+
+    _lobbyRoomCodeLabel = [[UILabel alloc] init];
+    _lobbyRoomCodeLabel.text = @"Room: -";
+    _lobbyRoomCodeLabel.font = [UIFont monospacedSystemFontOfSize:14.0 weight:UIFontWeightBold];
+    _lobbyRoomCodeLabel.textColor = [UIColor colorWithRed:0.62 green:0.92 blue:1.0 alpha:1.0];
+
+    _lobbyCopyCodeButton = [self makeLobbyActionButtonWithTitle:@"Copy Code"
+                                                           color:[UIColor colorWithWhite:0.26 alpha:1.0]
+                                                          action:@selector(onLobbyCopyCodeTapped)];
+    [_lobbyCopyCodeButton.widthAnchor constraintEqualToConstant:110.0].active = YES;
+    UIStackView* codeHdrRow = [[UIStackView alloc] initWithArrangedSubviews:@[ _lobbyRoomCodeLabel, _lobbyCopyCodeButton ]];
+    codeHdrRow.axis = UILayoutConstraintAxisHorizontal;
+    codeHdrRow.spacing = 8.0;
+    codeHdrRow.alignment = UIStackViewAlignmentCenter;
+    [_lobbyRoomSection addArrangedSubview:codeHdrRow];
+
+    _lobbyHostMatchButton = [self makeLobbyActionButtonWithTitle:@"Host Match (:46318) / Chờ đối thủ"
+                                                            color:[UIColor colorWithRed:0.18 green:0.55 blue:0.92 alpha:1.0]
+                                                           action:@selector(onLobbyHostMatchTapped)];
+    _lobbyLeaveRoomButton = [self makeLobbyActionButtonWithTitle:@"Leave / Rời phòng"
+                                                            color:[UIColor colorWithRed:0.72 green:0.22 blue:0.22 alpha:1.0]
+                                                           action:@selector(onLobbyLeaveRoomTapped)];
+    [_lobbyLeaveRoomButton.widthAnchor constraintEqualToConstant:148.0].active = YES;
+    UIStackView* roomActionsRow = [[UIStackView alloc] initWithArrangedSubviews:@[ _lobbyHostMatchButton, _lobbyLeaveRoomButton ]];
+    roomActionsRow.axis = UILayoutConstraintAxisHorizontal;
+    roomActionsRow.spacing = 8.0;
+    [_lobbyRoomSection addArrangedSubview:roomActionsRow];
+
+    UILabel* playersHdr = [[UILabel alloc] init];
+    playersHdr.text = @"PLAYERS IN ROOM / NGƯỜI CHƠI TRONG PHÒNG";
+    playersHdr.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    playersHdr.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    [_lobbyRoomSection addArrangedSubview:playersHdr];
+
+    _lobbyPlayersStack = [[UIStackView alloc] init];
+    _lobbyPlayersStack.axis = UILayoutConstraintAxisVertical;
+    _lobbyPlayersStack.spacing = 4.0;
+    [_lobbyRoomSection addArrangedSubview:_lobbyPlayersStack];
+
+    [form addArrangedSubview:_lobbyRoomSection];
+
+    // Live status box
+    _lobbyStatusTextView = [[UITextView alloc] init];
+    _lobbyStatusTextView.editable = NO;
+    _lobbyStatusTextView.selectable = NO;
+    _lobbyStatusTextView.scrollEnabled = NO;
+    _lobbyStatusTextView.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    _lobbyStatusTextView.textColor = [UIColor colorWithRed:0.76 green:0.94 blue:1.0 alpha:1.0];
+    _lobbyStatusTextView.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
+    _lobbyStatusTextView.layer.cornerRadius = 8.0;
+    _lobbyStatusTextView.textContainerInset = UIEdgeInsetsMake(6, 6, 6, 6);
+    _lobbyStatusTextView.text = @"State: Offline";
+    [form addArrangedSubview:_lobbyStatusTextView];
 
     UILabel* hint = [[UILabel alloc] init];
     hint.numberOfLines = 0;
     hint.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightRegular];
     hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.5];
-    hint.text = @"LAN / Tailscale / ZeroTier / port-forwarded UDP. The handshake keeps running while the game is paused; "
-                @"Close, then Resume to play. / Kết nối vẫn chạy khi tạm dừng; bấm Close rồi Resume để chơi.";
+    hint.text = @"CCCaster v3.1 Server Lobby (150.230.44.244:3502). Đóng bảng rồi bấm Resume để vào game khi trận bắt đầu.";
     [form addArrangedSubview:hint];
-
-    [self applyNetplayModeLayout];
 }
 
-- (NSInteger)selectedNetplayMode {
-    return _netplayModeControl.selectedSegmentIndex;
-}
-
-- (void)applyNetplayModeLayout {
-    NSInteger mode = [self selectedNetplayMode];
-    _netplayIPContainer.hidden = (mode == kNetplayModeHost);
-    _netplayLocalIPButton.hidden = (mode != kNetplayModeHost);
-
-    NSString* primaryTitle = (mode == kNetplayModeHost) ? @"Start Host"
-                           : (mode == kNetplayModeJoin) ? @"Join" : @"Spectate";
-    UIButtonConfiguration* cfg = _netplayPrimaryButton.configuration;
-    cfg.title = primaryTitle;
-    _netplayPrimaryButton.configuration = cfg;
-}
-
-- (void)onNetplayModeChanged {
+- (void)onLobbyButtonTapped {
     [self.view endEditing:YES];
-    _netplayFormMessage = nil;
-    _netplayCachedLocalIPv4 = NetplayNSString(mbaa_recomp::RuntimeEngine::get_local_ipv4());
-    [self applyNetplayModeLayout];
-    [self refreshNetplayUI];
+    _lobbyFormMessage = nil;
+    _lobbyPanelView.hidden = NO;
+    [self.view bringSubviewToFront:_lobbyPanelView];
+    [_lobbyScrollView setContentOffset:CGPointZero animated:NO];
+    [self refreshLobbyUI];
 }
 
-- (void)onNetplayButtonTapped {
+- (void)closeLobbyPanel {
     [self.view endEditing:YES];
-    _netplayFormMessage = nil;
-    _netplayCachedLocalIPv4 = NetplayNSString(mbaa_recomp::RuntimeEngine::get_local_ipv4());
-    [self applyNetplayModeLayout];
-    _netplayPanelView.hidden = NO;
-    [self.view bringSubviewToFront:_netplayPanelView];
-    [_netplayScrollView setContentOffset:CGPointZero animated:NO];
-    [self refreshNetplayUI];
+    _lobbyPanelView.hidden = YES;
 }
 
-- (void)closeNetplayPanel {
-    [self.view endEditing:YES];
-    _netplayPanelView.hidden = YES;
+- (void)onLobbyCloseTapped {
+    [self closeLobbyPanel];
 }
 
-- (void)onNetplayCloseTapped {
-    [self closeNetplayPanel];
-}
-
-- (void)onNetplayBackgroundTapped {
+- (void)onLobbyBackgroundTapped {
     [self.view endEditing:YES];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer shouldReceiveTouch:(UITouch*)touch {
     (void)gestureRecognizer;
-    // Let text fields, buttons and the segmented control handle their own taps.
     return ![touch.view isKindOfClass:[UIControl class]];
 }
 
@@ -877,258 +942,499 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
         GameViewController* strongSelf = weakSelf;
         UITextField* field = weakField;
         if (!strongSelf || !field || !field.isFirstResponder) return;
-        CGRect r = [strongSelf.netplayScrollView convertRect:field.bounds fromView:field];
-        [strongSelf.netplayScrollView scrollRectToVisible:CGRectInset(r, 0.0, -14.0) animated:YES];
+        CGRect r = [strongSelf.lobbyScrollView convertRect:field.bounds fromView:field];
+        [strongSelf.lobbyScrollView scrollRectToVisible:CGRectInset(r, 0.0, -14.0) animated:YES];
     });
 }
 
-- (void)onNetplayCopyAddressTapped {
-    mbaa_recomp::NetplayStatus st;
-    if (_engine && _engineStarted) st = _engine->netplay_status();
-    NSString* ip = (st.active && !st.local_ipv4.empty()) ? NetplayNSString(st.local_ipv4) : _netplayCachedLocalIPv4;
-    if (ip.length == 0) return;
-    NSString* port = (st.active && st.local_port != 0) ? [NSString stringWithFormat:@"%u", (unsigned)st.local_port]
-                                                       : (_netplayPortField.text ?: @"");
-    [UIPasteboard generalPasteboard].string = port.length ? [NSString stringWithFormat:@"%@:%@", ip, port] : ip;
-}
-
-/// Validates the form and fills `outConfig`. On failure returns NO and sets `outError`.
-- (BOOL)buildNetplayConfig:(mbaa_recomp::NetplayConfig*)outConfig mode:(NSInteger)mode error:(NSString**)outError {
+- (BOOL)buildLobbyConfig:(mbaa_recomp::LobbyConfig*)outConfig
+             requireCode:(BOOL)requireCode
+                   error:(NSString**)outError {
     NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    NSString* portText = [_netplayPortField.text stringByTrimmingCharactersInSet:ws];
-    NSString* ipText = [_netplayIPField.text stringByTrimmingCharactersInSet:ws];
 
-    // Accept a pasted "ip:port" (CCCaster style) in the IP field; its port wins.
-    if (mode != kNetplayModeHost) {
-        NSArray<NSString*>* parts = [ipText componentsSeparatedByString:@":"];
-        if (parts.count == 2) {
-            ipText = parts[0];
-            portText = parts[1];
-        } else if (parts.count > 2) {
-            *outError = @"IP Address must be IPv4 (a.b.c.d or a.b.c.d:port).";
-            return NO;
-        }
-    }
-
-    int port = 0;
-    long minPort = (mode == kNetplayModeHost) ? 0 : 1;
-    if (!NetplayParseInt(portText, minPort, 65535, &port)) {
-        *outError = (mode == kNetplayModeHost) ? @"Port must be 0..65535 (0 = pick a free port)."
-                                               : @"Port must be 1..65535.";
+    std::string serverHost;
+    uint16_t serverPort = mbaa_recomp::kCccasterDefaultLobbyPort;
+    if (!LobbyParseServerHostPort(_lobbyServerField.text, serverHost, serverPort)) {
+        *outError = @"Server must be host:port (e.g. 150.230.44.244:3502).";
         return NO;
     }
 
-    if (mode != kNetplayModeHost && !NetplayIsValidIPv4(ipText)) {
-        *outError = @"IP Address must be a valid IPv4 address (e.g. 192.168.1.20).";
-        return NO;
-    }
-
-    NSString* name = [_netplayNameField.text stringByTrimmingCharactersInSet:ws];
-    if (name.length > kNetplayMaxNameLength) name = [name substringToIndex:kNetplayMaxNameLength];
-    if (name.length == 0) name = NetplayNSString(mbaa_recomp::NetplayConfig{}.player_name);
+    NSString* name = [_lobbyNameField.text stringByTrimmingCharactersInSet:ws];
+    if (name.length > kLobbyMaxNameLength) name = [name substringToIndex:kLobbyMaxNameLength];
+    if (name.length == 0) name = LobbyNSString(mbaa_recomp::LobbyConfig{}.player_name);
 
     int delay = -1;
-    NSString* delayText = [[_netplayDelayField.text stringByTrimmingCharactersInSet:ws] lowercaseString];
+    NSString* delayText = [[_lobbyDelayField.text stringByTrimmingCharactersInSet:ws] lowercaseString];
     if (delayText.length != 0 && ![delayText isEqualToString:@"auto"]) {
-        if (!NetplayParseInt(delayText, 0, kNetplayUiMaxDelay, &delay)) {
-            *outError = @"Delay must be Auto or a number 0..10.";
+        if (!LobbyParseInt(delayText, 0, kLobbyUiMaxDelay, &delay)) {
+            *outError = @"Delay must be Auto or 0..10.";
             return NO;
         }
     }
 
     int rollback = 0;
-    NSString* rollbackText = [_netplayRollbackField.text stringByTrimmingCharactersInSet:ws];
-    if (!NetplayParseInt(rollbackText, 0, kNetplayUiMaxRollback, &rollback)) {
-        *outError = @"Rollback must be a number 0..15.";
+    NSString* rollbackText = [_lobbyRollbackField.text stringByTrimmingCharactersInSet:ws];
+    if (!LobbyParseInt(rollbackText, 0, kLobbyUiMaxRollback, &rollback)) {
+        *outError = @"Rollback must be 0..15.";
         return NO;
     }
 
-    mbaa_recomp::NetplayConfig cfg{};
-    cfg.peer_ip      = (mode == kNetplayModeHost) ? std::string() : std::string(ipText.UTF8String);
-    cfg.port         = (uint16_t)port;
-    cfg.player_name  = std::string(name.UTF8String);
+    NSString* code = [_lobbyCodeField.text stringByTrimmingCharactersInSet:ws];
+    std::string cleanCode = mbaa_recomp::normalize_lobby_code(code.UTF8String ? code.UTF8String : "");
+    if (requireCode && !mbaa_recomp::is_valid_lobby_code(cleanCode)) {
+        *outError = @"Room code must be 2-8 letters/numbers.";
+        return NO;
+    }
+
+    mbaa_recomp::LobbyConfig cfg{};
+    cfg.server_host  = serverHost;
+    cfg.server_port  = serverPort;
+    cfg.player_name  = std::string(name.UTF8String ? name.UTF8String : "iOS");
+    cfg.room_code    = cleanCode;
     cfg.delay_frames = delay;
     cfg.max_rollback = rollback;
     *outConfig = cfg;
 
-    // Normalize the visible fields to what is actually used and persist them.
-    _netplayIPField.text = (mode == kNetplayModeHost) ? _netplayIPField.text : ipText;
-    _netplayPortField.text = [NSString stringWithFormat:@"%d", port];
-    _netplayNameField.text = name;
-    _netplayDelayField.text = (delay < 0) ? @"Auto" : [NSString stringWithFormat:@"%d", delay];
-    _netplayRollbackField.text = [NSString stringWithFormat:@"%d", rollback];
+    NSString* normalizedServer = [NSString stringWithFormat:@"%s:%u", serverHost.c_str(), (unsigned)serverPort];
+    _lobbyServerField.text = normalizedServer;
+    _lobbyNameField.text = name;
+    _lobbyDelayField.text = (delay < 0) ? @"Auto" : [NSString stringWithFormat:@"%d", delay];
+    _lobbyRollbackField.text = [NSString stringWithFormat:@"%d", rollback];
+    if (requireCode) {
+        _lobbyCodeField.text = LobbyNSString(cleanCode);
+    }
 
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-    [defaults setInteger:mode forKey:kNetplayDefaultsMode];
-    [defaults setObject:name forKey:kNetplayDefaultsName];
-    if (mode != kNetplayModeHost) [defaults setObject:ipText forKey:kNetplayDefaultsIP];
-    [defaults setObject:_netplayPortField.text forKey:kNetplayDefaultsPort];
-    [defaults setObject:_netplayDelayField.text forKey:kNetplayDefaultsDelay];
-    [defaults setObject:_netplayRollbackField.text forKey:kNetplayDefaultsRollback];
+    [defaults setObject:normalizedServer forKey:kLobbyDefaultsServer];
+    [defaults setObject:name forKey:kLobbyDefaultsName];
+    [defaults setObject:_lobbyDelayField.text forKey:kLobbyDefaultsDelay];
+    [defaults setObject:_lobbyRollbackField.text forKey:kLobbyDefaultsRollback];
+    if (requireCode) {
+        [defaults setObject:_lobbyCodeField.text forKey:kLobbyDefaultsCode];
+    }
     return YES;
 }
 
-- (void)onNetplayPrimaryTapped {
+- (void)startCreateRoomPrivate:(BOOL)isPrivate {
     [self.view endEditing:YES];
     if (!_engine || !_engineStarted) {
-        _netplayFormMessage = @"Engine is not running (BYOC assets missing or init failed).";
-        [self refreshNetplayUI];
+        _lobbyFormMessage = @"Engine is not running (BYOC assets missing).";
+        [self refreshLobbyUI];
         return;
     }
-
-    NSInteger mode = [self selectedNetplayMode];
-    mbaa_recomp::NetplayConfig cfg{};
+    mbaa_recomp::LobbyConfig cfg{};
     NSString* error = nil;
-    if (![self buildNetplayConfig:&cfg mode:mode error:&error]) {
-        _netplayFormMessage = error;
-        [self refreshNetplayUI];
+    if (![self buildLobbyConfig:&cfg requireCode:NO error:&error]) {
+        _lobbyFormMessage = error;
+        [self refreshLobbyUI];
         return;
     }
-
-    bool ok = false;
-    if (mode == kNetplayModeHost) {
-        ok = _engine->start_netplay_host(cfg);
-    } else if (mode == kNetplayModeJoin) {
-        ok = _engine->start_netplay_join(cfg);
-    } else {
-        ok = _engine->start_netplay_spectate(cfg);
+    cfg.is_private = (isPrivate == YES);
+    _lobbyFormMessage = nil;
+    if (!_engine->lobby_create_room(cfg)) {
+        mbaa_recomp::LobbyStatus st = _engine->lobby_status();
+        NSString* detail = LobbyNSString(st.last_error);
+        _lobbyFormMessage = detail.length ? detail : @"Failed to connect to lobby server.";
     }
-
-    if (ok) {
-        _netplayFormMessage = nil;
-    } else {
-        mbaa_recomp::NetplayStatus st = _engine->netplay_status();
-        NSString* detail = NetplayNSString(st.last_error);
-        _netplayFormMessage = detail.length ? detail : @"Failed to start netplay session.";
-    }
-    [self refreshNetplayUI];
+    [self refreshLobbyUI];
 }
 
-- (void)onNetplayDisconnectTapped {
+- (void)onLobbyCreatePrivateTapped {
+    [self startCreateRoomPrivate:YES];
+}
+
+- (void)onLobbyCreatePublicTapped {
+    [self startCreateRoomPrivate:NO];
+}
+
+- (void)onLobbyJoinCodeTapped {
+    [self.view endEditing:YES];
+    if (!_engine || !_engineStarted) {
+        _lobbyFormMessage = @"Engine is not running (BYOC assets missing).";
+        [self refreshLobbyUI];
+        return;
+    }
+    mbaa_recomp::LobbyConfig cfg{};
+    NSString* error = nil;
+    if (![self buildLobbyConfig:&cfg requireCode:YES error:&error]) {
+        _lobbyFormMessage = error;
+        [self refreshLobbyUI];
+        return;
+    }
+    cfg.is_private = true;
+    _lobbyFormMessage = nil;
+    if (!_engine->lobby_join_room(cfg)) {
+        mbaa_recomp::LobbyStatus st = _engine->lobby_status();
+        NSString* detail = LobbyNSString(st.last_error);
+        _lobbyFormMessage = detail.length ? detail : @"Failed to join lobby room.";
+    }
+    [self refreshLobbyUI];
+}
+
+- (void)onLobbyRefreshPublicTapped {
+    [self.view endEditing:YES];
+    if (!_engine || !_engineStarted) {
+        _lobbyFormMessage = @"Engine is not running (BYOC assets missing).";
+        [self refreshLobbyUI];
+        return;
+    }
+    mbaa_recomp::LobbyConfig cfg{};
+    NSString* error = nil;
+    if (![self buildLobbyConfig:&cfg requireCode:NO error:&error]) {
+        _lobbyFormMessage = error;
+        [self refreshLobbyUI];
+        return;
+    }
+    _lobbyFormMessage = nil;
+    if (!_engine->lobby_refresh_public_rooms(cfg.server_host, cfg.server_port)) {
+        mbaa_recomp::LobbyStatus st = _engine->lobby_status();
+        NSString* detail = LobbyNSString(st.last_error);
+        _lobbyFormMessage = detail.length ? detail : @"Failed to refresh public rooms.";
+    }
+    [self refreshLobbyUI];
+}
+
+- (void)onPublicRoomRowTapped:(UIButton*)sender {
+    if (sender.tag < 0 || (NSUInteger)sender.tag >= _publicRoomCodes.count) return;
+    NSString* code = _publicRoomCodes[(NSUInteger)sender.tag];
+    if (code.length == 0) return;
+    _lobbyCodeField.text = code;
+    [self onLobbyJoinCodeTapped];
+}
+
+- (void)onLobbyCopyCodeTapped {
+    if (!_engine || !_engineStarted) return;
+    mbaa_recomp::LobbyStatus st = _engine->lobby_status();
+    NSString* code = LobbyNSString(st.room_code);
+    if (code.length == 0) return;
+    [UIPasteboard generalPasteboard].string = code;
+    UIButtonConfiguration* cfg = _lobbyCopyCodeButton.configuration;
+    cfg.title = @"Copied!";
+    _lobbyCopyCodeButton.configuration = cfg;
+    __weak GameViewController* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        GameViewController* strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UIButtonConfiguration* restore = strongSelf.lobbyCopyCodeButton.configuration;
+        restore.title = @"Copy Code";
+        strongSelf.lobbyCopyCodeButton.configuration = restore;
+    });
+}
+
+- (void)onLobbyHostMatchTapped {
+    [self.view endEditing:YES];
+    if (!_engine || !_engineStarted) return;
+    mbaa_recomp::LobbyStatus st = _engine->lobby_status();
+    if (st.is_hosting || st.match_active ||
+        st.state == mbaa_recomp::LobbyConnState::Challenging) {
+        _engine->lobby_stop_hosting();
+    } else {
+        _lobbyFormMessage = nil;
+        if (!_engine->lobby_host_match()) {
+            mbaa_recomp::LobbyStatus after = _engine->lobby_status();
+            NSString* detail = LobbyNSString(after.last_error);
+            _lobbyFormMessage = detail.length ? detail : @"Failed to host match on UDP.";
+        }
+    }
+    [self refreshLobbyUI];
+}
+
+- (void)onLobbyChallengeRowTapped:(UIButton*)sender {
+    if (!_engine || !_engineStarted) return;
+    if (sender.tag < 0 || (NSUInteger)sender.tag >= _roomPlayerTargets.count) return;
+    NSDictionary<NSString*, NSString*>* info = _roomPlayerTargets[(NSUInteger)sender.tag];
+    NSString* name = info[@"name"] ?: @"";
+    NSString* addr = info[@"addr"] ?: @"";
+    if (name.length == 0) return;
+    _lobbyFormMessage = nil;
+    if (!_engine->lobby_challenge_player(name.UTF8String, addr.UTF8String)) {
+        mbaa_recomp::LobbyStatus st = _engine->lobby_status();
+        NSString* detail = LobbyNSString(st.last_error);
+        _lobbyFormMessage = detail.length ? detail : @"Failed to challenge player.";
+    }
+    [self refreshLobbyUI];
+}
+
+- (void)onLobbyLeaveRoomTapped {
     [self.view endEditing:YES];
     if (_engine && _engineStarted) {
-        _engine->stop_netplay();
+        _engine->lobby_leave_room();
     }
-    _netplayFormMessage = nil;
-    [self refreshNetplayUI];
+    _lobbyFormMessage = nil;
+    [self refreshLobbyUI];
 }
 
-- (void)startNetplayRefreshTimer {
-    [_netplayRefreshTimer invalidate];
+- (void)startLobbyRefreshTimer {
+    [_lobbyRefreshTimer invalidate];
     __weak GameViewController* weakSelf = self;
-    NSTimer* timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer* t) {
+    NSTimer* timer = [NSTimer timerWithTimeInterval:0.20 repeats:YES block:^(NSTimer* t) {
         (void)t;
-        [weakSelf refreshNetplayUI];
+        [weakSelf refreshLobbyUI];
     }];
     timer.tolerance = 0.05;
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    _netplayRefreshTimer = timer;
+    _lobbyRefreshTimer = timer;
 }
 
-- (void)refreshNetplayUI {
+- (void)refreshLobbyUI {
     const BOOL engineUp = (_engine && _engineStarted);
-    mbaa_recomp::NetplayStatus st;
+    mbaa_recomp::LobbyStatus st;
     if (engineUp) {
-        st = _engine->netplay_status();
+        st = _engine->lobby_status();
     }
-    [self updateNetplayHudWithStatus:st engineUp:engineUp];
-    if (!_netplayPanelView.hidden) {
-        [self updateNetplayPanelWithStatus:st engineUp:engineUp];
+    [self updateLobbyHudWithStatus:st engineUp:engineUp];
+    if (!_lobbyPanelView.hidden) {
+        [self updateLobbyPanelWithStatus:st engineUp:engineUp];
     }
 }
 
-- (void)updateNetplayHudWithStatus:(const mbaa_recomp::NetplayStatus&)st engineUp:(BOOL)engineUp {
-    if (!engineUp || !st.active) {
-        _netplayHudLabel.hidden = YES;
+- (void)updateLobbyHudWithStatus:(const mbaa_recomp::LobbyStatus&)st engineUp:(BOOL)engineUp {
+    if (!engineUp || st.state == mbaa_recomp::LobbyConnState::Disconnected) {
+        _lobbyHudLabel.hidden = YES;
         return;
     }
+    NSString* codeTag = st.room_code.empty()
+                            ? @"Lobby"
+                            : [NSString stringWithFormat:@"Lobby %@", LobbyNSString(st.room_code)];
     NSString* text = nil;
-    switch (st.state) {
-        case mbaa_recomp::NetplayConnState::Listening:
-            text = (st.local_port != 0) ? [NSString stringWithFormat:@"CC 3.1 | Host :%u", (unsigned)st.local_port]
-                                        : @"CC 3.1 | Hosting";
-            break;
-        case mbaa_recomp::NetplayConnState::Connecting:
-        case mbaa_recomp::NetplayConnState::Handshaking:
-            text = @"CC 3.1 | Connecting...";
-            break;
-        case mbaa_recomp::NetplayConnState::Connected:
-        case mbaa_recomp::NetplayConnState::InGame:
-            text = [NSString stringWithFormat:@"CC 3.1 | %.0fms | D%d R%d", st.ping_ms, st.delay_frames, st.max_rollback];
-            if (st.desync_count != 0) {
-                text = [text stringByAppendingFormat:@" | DS%u", (unsigned)st.desync_count];
-            }
-            break;
-        case mbaa_recomp::NetplayConnState::Error:
-            text = @"CC 3.1 | Error";
-            break;
-        case mbaa_recomp::NetplayConnState::Offline:
-            break;
+    if (st.in_match || st.match_connected) {
+        text = [NSString stringWithFormat:@"%@ | %.0fms | D%d R%d",
+                codeTag, st.ping_ms, st.delay_frames, st.max_rollback];
+        if (st.desync_count != 0) {
+            text = [text stringByAppendingFormat:@" | DS%u", (unsigned)st.desync_count];
+        }
+    } else if (st.is_hosting) {
+        const uint16_t port = (st.local_match_port != 0u) ? st.local_match_port : mbaa_recomp::kCccasterLobbyMatchPort;
+        text = [NSString stringWithFormat:@"%@ | Hosting :%u", codeTag, (unsigned)port];
+    } else if (st.match_active) {
+        text = [NSString stringWithFormat:@"%@ | Connecting UDP...", codeTag];
+    } else if (st.in_room) {
+        text = codeTag;
+    } else if (st.state == mbaa_recomp::LobbyConnState::Connecting ||
+               st.state == mbaa_recomp::LobbyConnState::CreatingRoom ||
+               st.state == mbaa_recomp::LobbyConnState::JoiningRoom) {
+        text = @"Lobby | Connecting...";
+    } else if (st.state == mbaa_recomp::LobbyConnState::Error) {
+        text = @"Lobby | Error";
     }
+
     if (!text) {
-        _netplayHudLabel.hidden = YES;
+        _lobbyHudLabel.hidden = YES;
         return;
     }
     NSString* padded = [NSString stringWithFormat:@"  %@  ", text];
-    if (![_netplayHudLabel.text isEqualToString:padded]) {
-        _netplayHudLabel.text = padded;
+    if (![_lobbyHudLabel.text isEqualToString:padded]) {
+        _lobbyHudLabel.text = padded;
     }
-    _netplayHudLabel.hidden = NO;
+    _lobbyHudLabel.hidden = NO;
 }
 
-- (void)updateNetplayPanelWithStatus:(const mbaa_recomp::NetplayStatus&)st engineUp:(BOOL)engineUp {
-    const BOOL active = engineUp && st.active;
-    const BOOL formEnabled = !active;
+- (void)rebuildPublicRoomsList:(const mbaa_recomp::LobbyStatus&)st {
+    NSMutableString* sig = [NSMutableString string];
+    for (const auto& r : st.public_rooms) {
+        [sig appendFormat:@"%@|%@;", LobbyNSString(r.code), LobbyNSString(r.label)];
+    }
+    if ([sig isEqualToString:_lastPublicRoomsSignature]) return;
+    _lastPublicRoomsSignature = [sig copy];
 
-    _netplayModeControl.enabled = formEnabled;
-    _netplayIPField.enabled = formEnabled;
-    _netplayPortField.enabled = formEnabled;
-    _netplayNameField.enabled = formEnabled;
-    _netplayDelayField.enabled = formEnabled;
-    _netplayRollbackField.enabled = formEnabled;
-    _netplayPrimaryButton.enabled = (engineUp && !active);
-    _netplayDisconnectButton.enabled = active;
+    for (UIView* v in _lobbyPublicRoomsStack.arrangedSubviews) {
+        [_lobbyPublicRoomsStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [_publicRoomCodes removeAllObjects];
 
-    // Host: show the address the peer should type (LAN / VPN IPv4 + port).
-    NSString* ip = (active && !st.local_ipv4.empty()) ? NetplayNSString(st.local_ipv4) : _netplayCachedLocalIPv4;
-    NSString* port = (active && st.local_port != 0) ? [NSString stringWithFormat:@"%u", (unsigned)st.local_port]
-                                                    : (_netplayPortField.text ?: @"");
-    NSString* localTitle = (ip.length == 0)
-        ? @"Local IPv4: unavailable (join Wi-Fi / VPN)"
-        : [NSString stringWithFormat:@"Local IPv4: %@%@%@  (tap to copy)", ip, port.length ? @":" : @"", port];
-    UIButtonConfiguration* localCfg = _netplayLocalIPButton.configuration;
-    if (![localCfg.title isEqualToString:localTitle]) {
-        localCfg.title = localTitle;
-        _netplayLocalIPButton.configuration = localCfg;
+    if (st.public_rooms.empty()) {
+        UILabel* empty = [[UILabel alloc] init];
+        empty.text = @"Tap 'Refresh / Tìm phòng' to load public rooms.";
+        empty.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+        empty.textColor = [UIColor colorWithWhite:1.0 alpha:0.45];
+        [_lobbyPublicRoomsStack addArrangedSubview:empty];
+        return;
+    }
+
+    for (const auto& r : st.public_rooms) {
+        if (r.code.empty()) continue;
+        NSInteger idx = (NSInteger)_publicRoomCodes.count;
+        NSString* codeStr = LobbyNSString(r.code);
+        [_publicRoomCodes addObject:codeStr];
+        NSString* title = [NSString stringWithFormat:@"Join [%@]  %@", codeStr, LobbyNSString(r.label)];
+        UIButton* btn = [self makeLobbyActionButtonWithTitle:title
+                                                      color:[UIColor colorWithWhite:0.20 alpha:1.0]
+                                                     action:@selector(onPublicRoomRowTapped:)];
+        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+        btn.tag = idx;
+        [_lobbyPublicRoomsStack addArrangedSubview:btn];
+    }
+}
+
+- (void)rebuildPlayersList:(const mbaa_recomp::LobbyStatus&)st {
+    NSMutableString* sig = [NSMutableString string];
+    [sig appendFormat:@"self=%@|h=%d|m=%d|st=%d|",
+                      LobbyNSString(st.player_name),
+                      st.is_hosting ? 1 : 0,
+                      st.in_match ? 1 : 0,
+                      (int)st.state];
+    for (const auto& p : st.players) {
+        [sig appendFormat:@"%@|%@|%@|%@|%d;",
+                          LobbyNSString(p.name),
+                          LobbyNSString(p.target_name),
+                          LobbyNSString(p.addr_port),
+                          LobbyNSString(p.status_label),
+                          p.is_hosting ? 1 : 0];
+    }
+    if (_lastPlayersSignature && [sig isEqualToString:_lastPlayersSignature]) return;
+    _lastPlayersSignature = [sig copy];
+
+    for (UIView* v in _lobbyPlayersStack.arrangedSubviews) {
+        [_lobbyPlayersStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [_roomPlayerTargets removeAllObjects];
+
+    if (st.players.empty()) {
+        UILabel* empty = [[UILabel alloc] init];
+        empty.text = @"Waiting for players in room...";
+        empty.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+        empty.textColor = [UIColor colorWithWhite:1.0 alpha:0.5];
+        [_lobbyPlayersStack addArrangedSubview:empty];
+        return;
+    }
+
+    const BOOL busyLocally = st.is_hosting || st.in_match ||
+                             (st.state == mbaa_recomp::LobbyConnState::Challenging);
+
+    for (const auto& p : st.players) {
+        NSString* nameStr = LobbyNSString(p.name);
+        NSString* targetStr = LobbyNSString(p.target_name.empty() ? p.name : p.target_name);
+        NSString* addrStr = LobbyNSString(p.addr_port);
+        NSString* statusStr = LobbyNSString(p.status_label.empty() ? "Waiting" : p.status_label);
+        const BOOL isSelf = (!p.target_name.empty() && p.target_name == st.player_name) ||
+                            (p.name == st.player_name);
+        const BOOL isWaitingPeer = !p.is_hosting && p.addr_port.empty();
+        const BOOL canChallenge = !isSelf && !busyLocally && (p.is_hosting || isWaitingPeer);
+
+        UIView* row = [[UIView alloc] init];
+        row.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
+        row.layer.cornerRadius = 8.0;
+
+        UILabel* lbl = [[UILabel alloc] init];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        lbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+        lbl.textColor = [UIColor whiteColor];
+        lbl.text = isSelf
+            ? [NSString stringWithFormat:@"%@ (You)%@", nameStr, p.is_hosting ? @" [HOST]" : @""]
+            : (p.is_hosting
+                ? [NSString stringWithFormat:@"%@  [HOST]", nameStr]
+                : [NSString stringWithFormat:@"%@  [%@]", nameStr, statusStr]);
+        [row addSubview:lbl];
+
+        if (canChallenge) {
+            NSInteger idx = (NSInteger)_roomPlayerTargets.count;
+            [_roomPlayerTargets addObject:@{ @"name" : targetStr, @"addr" : addrStr }];
+            NSString* btnTitle = p.is_hosting ? @"Fight / Vào trận" : @"Challenge / Mời đấu";
+            UIColor* btnColor = p.is_hosting
+                ? [UIColor colorWithRed:0.16 green:0.58 blue:0.36 alpha:1.0]
+                : [UIColor colorWithRed:0.18 green:0.46 blue:0.78 alpha:1.0];
+            UIButton* fightBtn = [self makeLobbyActionButtonWithTitle:btnTitle
+                                                               color:btnColor
+                                                              action:@selector(onLobbyChallengeRowTapped:)];
+            fightBtn.translatesAutoresizingMaskIntoConstraints = NO;
+            fightBtn.tag = idx;
+            [row addSubview:fightBtn];
+            [NSLayoutConstraint activateConstraints:@[
+                [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:10.0],
+                [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+                [fightBtn.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-6.0],
+                [fightBtn.topAnchor constraintEqualToAnchor:row.topAnchor constant:4.0],
+                [fightBtn.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-4.0],
+                [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:fightBtn.leadingAnchor constant:-8.0],
+            ]];
+        } else {
+            [NSLayoutConstraint activateConstraints:@[
+                [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:10.0],
+                [lbl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-10.0],
+                [lbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:7.0],
+                [lbl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-7.0],
+            ]];
+        }
+        [_lobbyPlayersStack addArrangedSubview:row];
+    }
+}
+
+- (void)updateLobbyPanelWithStatus:(const mbaa_recomp::LobbyStatus&)st engineUp:(BOOL)engineUp {
+    const BOOL inRoom = engineUp && st.in_room;
+    const BOOL settingsEditable = !inRoom && !st.match_active;
+
+    _lobbyNameField.enabled = settingsEditable;
+    _lobbyServerField.enabled = settingsEditable;
+    _lobbyDelayField.enabled = settingsEditable;
+    _lobbyRollbackField.enabled = settingsEditable;
+
+    _lobbyEntrySection.hidden = inRoom;
+    _lobbyRoomSection.hidden = !inRoom;
+
+    _lobbyCreatePrivateButton.enabled = engineUp;
+    _lobbyCreatePublicButton.enabled = engineUp;
+    _lobbyJoinCodeButton.enabled = engineUp;
+    _lobbyRefreshPublicButton.enabled = engineUp;
+
+    if (inRoom) {
+        NSString* codeStr = st.room_code.empty() ? @"PUBLIC" : LobbyNSString(st.room_code);
+        _lobbyRoomCodeLabel.text = [NSString stringWithFormat:@"ROOM: %@", codeStr];
+        _lobbyCopyCodeButton.hidden = st.room_code.empty();
+
+        UIButtonConfiguration* hostCfg = _lobbyHostMatchButton.configuration;
+        if (st.is_hosting) {
+            hostCfg.title = @"Stop Hosting / Hủy chờ";
+            hostCfg.baseBackgroundColor = [UIColor colorWithRed:0.72 green:0.46 blue:0.12 alpha:1.0];
+        } else if (st.state == mbaa_recomp::LobbyConnState::Challenging) {
+            hostCfg.title = @"Cancel Challenge / Hủy lời mời";
+            hostCfg.baseBackgroundColor = [UIColor colorWithRed:0.72 green:0.46 blue:0.12 alpha:1.0];
+        } else if (st.match_active) {
+            hostCfg.title = @"Cancel Match / Hủy kết nối";
+            hostCfg.baseBackgroundColor = [UIColor colorWithRed:0.72 green:0.46 blue:0.12 alpha:1.0];
+        } else {
+            const uint16_t port = (st.local_match_port != 0u) ? st.local_match_port : mbaa_recomp::kCccasterLobbyMatchPort;
+            hostCfg.title = [NSString stringWithFormat:@"Host Match (:%u) / Chờ đối thủ", (unsigned)port];
+            hostCfg.baseBackgroundColor = [UIColor colorWithRed:0.18 green:0.55 blue:0.92 alpha:1.0];
+        }
+        _lobbyHostMatchButton.configuration = hostCfg;
+        _lobbyHostMatchButton.enabled = !st.in_match;
+
+        [self rebuildPlayersList:st];
+    } else {
+        [self rebuildPublicRoomsList:st];
     }
 
     NSMutableString* text = [NSMutableString string];
     if (!engineUp) {
         [text appendString:@"State: Engine not running"];
     } else {
-        NSString* peer = st.peer_addr.empty() ? @"-" : NetplayNSString(st.peer_addr);
-        if (!st.peer_name.empty()) {
-            peer = [NSString stringWithFormat:@"%@ (%@)", peer, NetplayNSString(st.peer_name)];
+        NSString* opp = st.opponent_name.empty() ? @"-" : LobbyNSString(st.opponent_name);
+        if (!st.opponent_addr.empty()) {
+            opp = [NSString stringWithFormat:@"%@ (%@)", opp, LobbyNSString(st.opponent_addr)];
         }
-        [text appendFormat:@"State: %@\n", NetplayStateName(st)];
-        [text appendFormat:@"Peer: %@\n", peer];
-        if (st.connected) {
-            [text appendFormat:@"Ping: %.0f ms (one-way %.1f ms)\n", st.ping_ms, st.one_way_ms];
-        } else {
-            [text appendString:@"Ping: -\n"];
+        [text appendFormat:@"State: %@\n", LobbyStateName(st)];
+        if (st.match_active || st.match_connected || st.in_match) {
+            [text appendFormat:@"Opponent: %@\n", opp];
+            if (st.match_connected) {
+                [text appendFormat:@"Ping: %.0f ms (one-way %.1f ms) | D%d R%d\n",
+                                   st.ping_ms, st.one_way_ms, st.delay_frames, st.max_rollback];
+            } else {
+                [text appendFormat:@"Delay: %d  Rollback: %d\n", st.delay_frames, st.max_rollback];
+            }
+            [text appendFormat:@"Frame: %u  Rollbacks: %u  Desyncs: %u", (unsigned)st.current_frame,
+                               (unsigned)st.rollback_count, (unsigned)st.desync_count];
         }
-        [text appendFormat:@"Delay: %d  Rollback: %d\n", st.delay_frames, st.max_rollback];
-        [text appendFormat:@"Frame: %u  Rollbacks: %u  Desyncs: %u", (unsigned)st.current_frame,
-                           (unsigned)st.rollback_count, (unsigned)st.desync_count];
         if (!st.last_error.empty()) {
-            [text appendFormat:@"\nError: %@", NetplayNSString(st.last_error)];
+            [text appendFormat:@"%sError: %@", text.length ? "\n" : "", LobbyNSString(st.last_error)];
         }
     }
-    if (_netplayFormMessage.length) {
-        [text appendFormat:@"\n! %@", _netplayFormMessage];
+    if (_lobbyFormMessage.length) {
+        [text appendFormat:@"%s! %@", text.length ? "\n" : "", _lobbyFormMessage];
     }
-    if (![_netplayStatusTextView.text isEqualToString:text]) {
-        _netplayStatusTextView.text = text;
+    if (![_lobbyStatusTextView.text isEqualToString:text]) {
+        _lobbyStatusTextView.text = text;
     }
 }
 
@@ -1167,7 +1473,7 @@ static NSString* NetplayStateName(const mbaa_recomp::NetplayStatus& st) {
 
     _engineStarted = YES;
     _metalView.paused = (_pausedBySystem || _pausedByUser);
-    [self startNetplayRefreshTimer];
+    [self startLobbyRefreshTimer];
     [self updateViewportAndOverlayLayout];
 }
 

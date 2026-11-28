@@ -23,7 +23,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>MBAACC sử dụng kết nối UDP mạng nội bộ / VPN để chơi trực tuyến CCCaster v3.1 (Host/Join/Spectate). / MBAACC uses local network and VPN UDP sockets for CCCaster v3.1 P2P netplay (Host, Join, and Spectate).</string>
+	<string>MBAACC sử dụng mạng nội bộ / VPN cho CCCaster v3.1 Server Lobby và kết nối P2P UDP khi chơi trực tuyến. / MBAACC uses local network and VPN connections for CCCaster v3.1 Server Lobby and P2P UDP netplay.</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
