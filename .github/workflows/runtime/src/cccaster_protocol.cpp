@@ -851,6 +851,13 @@ public:
         return static_cast<int>(n);
     }
 
+    bool enable_broadcast() const noexcept {
+        if (fd_ == kInvalidSocket) return false;
+        const int yes = 1;
+        return ::setsockopt(fd_, SOL_SOCKET, SO_BROADCAST,
+                            reinterpret_cast<const char*>(&yes), sizeof(yes)) == 0;
+    }
+
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
 
 private:
@@ -910,6 +917,62 @@ bool resolve_ipv4_endpoint(const std::string& host_or_ip,
         err = "No IPv4 address for '" + host_or_ip + "'";
     }
     return found;
+}
+
+bool is_private_lan_ipv4(uint32_t addr_be) noexcept {
+    const uint32_t ip = ntohl(addr_be);
+    return (ip & 0xFF000000u) == 0x0A000000u || // 10.0.0.0/8 (RFC 1918)
+           (ip & 0xFFF00000u) == 0xAC100000u || // 172.16.0.0/12 (RFC 1918)
+           (ip & 0xFFFF0000u) == 0xC0A80000u || // 192.168.0.0/16 (RFC 1918)
+           (ip & 0xFFFF0000u) == 0xA9FE0000u || // 169.254.0.0/16 (link-local)
+           (ip & 0xFF000000u) == 0x7F000000u;   // 127.0.0.0/8 (loopback)
+}
+
+std::vector<IpEndpoint> collect_lan_broadcast_endpoints(uint16_t port) {
+    std::vector<IpEndpoint> out;
+    if (port == 0u) return out;
+    const uint16_t port_be = static_cast<uint16_t>(htons(port));
+    auto add_unique = [&](uint32_t bcast_be) {
+        if (bcast_be == 0u) return;
+        const IpEndpoint ep{bcast_be, port_be};
+        for (const IpEndpoint& ex : out) {
+            if (ex == ep) return;
+        }
+        out.push_back(ep);
+    };
+
+#if !defined(_WIN32)
+    ifaddrs* ifap = nullptr;
+    if (::getifaddrs(&ifap) == 0 && ifap != nullptr) {
+        for (ifaddrs* ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if ((ifa->ifa_flags & IFF_UP) == 0u) continue;
+            if ((ifa->ifa_flags & IFF_LOOPBACK) != 0u) continue;
+
+            const auto* sa = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
+            const uint32_t addr_be = sa->sin_addr.s_addr;
+            if (addr_be == 0u || (ntohl(addr_be) >> 24) == 127u) continue;
+
+            if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+                const auto* mask_sa = reinterpret_cast<const sockaddr_in*>(ifa->ifa_netmask);
+                const uint32_t mask_be = mask_sa->sin_addr.s_addr;
+                if (mask_be != 0u && mask_be != 0xFFFFFFFFu) {
+                    add_unique((addr_be & mask_be) | ~mask_be);
+                }
+            } else if ((ifa->ifa_flags & IFF_BROADCAST) != 0u &&
+                       ifa->ifa_broadaddr && ifa->ifa_broadaddr->sa_family == AF_INET) {
+                const auto* bcast_sa = reinterpret_cast<const sockaddr_in*>(ifa->ifa_broadaddr);
+                if (bcast_sa->sin_addr.s_addr != addr_be) {
+                    add_unique(bcast_sa->sin_addr.s_addr);
+                }
+            }
+        }
+        ::freeifaddrs(ifap);
+    }
+#endif
+
+    add_unique(static_cast<uint32_t>(htonl(INADDR_BROADCAST)));
+    return out;
 }
 
 // -----------------------------------------------------------------------------
@@ -988,28 +1051,37 @@ public:
                        size_t len,
                        uint64_t now_ms,
                        bool allow_initial_seq1_reset,
+                       bool allow_connect_request,
                        DispatchFn&& dispatch) {
         CccasterMsgType msg_type = CccasterMsgType::AckSequence;
         std::vector<uint8_t> body;
         if (!cccaster_decode_packet(data, len, msg_type, body)) {
             return;
         }
-        last_activity_ms_ = now_ms;
+
+        if (msg_type == CccasterMsgType::UdpControl) {
+            uint32_t seq_id = 0u;
+            CccasterUdpControlCode code = CccasterUdpControlCode::Unknown;
+            if (deserialize_udp_control(body, seq_id, code)) {
+                if (code == CccasterUdpControlCode::ConnectRequest && !allow_connect_request) {
+                    return;
+                }
+                last_activity_ms_ = now_ms;
+                // UdpControl::Disconnect bypasses GoBackN sequence gating cleanly.
+                if (code == CccasterUdpControlCode::Disconnect) {
+                    dispatch(msg_type, body);
+                    return;
+                }
+            } else {
+                last_activity_ms_ = now_ms;
+            }
+        } else {
+            last_activity_ms_ = now_ms;
+        }
 
         if (!cccaster_is_sequence_msg(msg_type)) {
             dispatch(msg_type, body);
             return;
-        }
-
-        // UdpControl::Disconnect bypasses GoBackN sequence gating cleanly.
-        if (msg_type == CccasterMsgType::UdpControl) {
-            uint32_t seq_id = 0u;
-            CccasterUdpControlCode code = CccasterUdpControlCode::Unknown;
-            if (deserialize_udp_control(body, seq_id, code) &&
-                code == CccasterUdpControlCode::Disconnect) {
-                dispatch(msg_type, body);
-                return;
-            }
         }
 
         if (body.size() < 4u) return;
@@ -1728,6 +1800,22 @@ struct CccasterNetClient::Impl {
     // Optional connected spectators on Host
     std::vector<SpectatorPeer> spectators;
 
+    // Optional NAT hole-punching endpoints while Listening / Connecting
+    struct PunchTarget {
+        IpEndpoint endpoint{};
+        uint64_t   last_tx_ms = 0u;
+    };
+    std::vector<PunchTarget> punch_targets;
+    std::vector<PunchTarget> lan_broadcast_targets;
+
+    struct RelayProbeState {
+        bool                 active = false;
+        IpEndpoint           endpoint{};
+        std::vector<uint8_t> payload;
+        uint64_t             last_tx_ms = 0u;
+    };
+    RelayProbeState relay_probe;
+
     static int clamp_rollback(int rb) noexcept {
         return std::clamp(rb, 0, static_cast<int>(kCccasterMaxRollback));
     }
@@ -1787,6 +1875,9 @@ struct CccasterNetClient::Impl {
         last_sent_frame        = 0xFFFFFFFFu;
         confirmed_remote_frame = 0xFFFFFFFFu;
         latest_spectate_frame  = 0xFFFFFFFFu;
+        punch_targets.clear();
+        lan_broadcast_targets.clear();
+        relay_probe = RelayProbeState{};
 
         remote_rng_states.clear();
         remote_sync_hashes.clear();
@@ -1865,9 +1956,20 @@ struct CccasterNetClient::Impl {
             set_error_locked(err);
             return false;
         }
-        if (!main_sock.open_udp(0u, false, err)) {
+        bool opened = false;
+        if (cfg.local_bind_port != 0u) {
+            std::string bind_err;
+            opened = main_sock.open_udp(cfg.local_bind_port, true, bind_err);
+        }
+        if (!opened && !main_sock.open_udp(0u, false, err)) {
             set_error_locked(err);
             return false;
+        }
+
+        (void)main_sock.enable_broadcast();
+        lan_broadcast_targets.clear();
+        for (const IpEndpoint& bcast_ep : collect_lan_broadcast_endpoints(target_port)) {
+            lan_broadcast_targets.push_back(PunchTarget{bcast_ep, 0u});
         }
 
         peer_ep            = target;
@@ -2014,6 +2116,8 @@ struct CccasterNetClient::Impl {
                 } else if (status.mode != CccasterClientMode::Host &&
                            code == CccasterUdpControlCode::ConnectReply &&
                            status.state == CccasterSessionState::Connecting) {
+                    peer_ep            = src;
+                    status.peer_addr   = src.to_string();
                     status.state       = CccasterSessionState::Handshaking;
                     status.state_label = make_state_label(status.state, status.mode);
                     (void)main_link.send_reliable(
@@ -2343,7 +2447,7 @@ struct CccasterNetClient::Impl {
             if (!sp) continue;
 
             sp->link.handle_packet(
-                spectate_sock, src, buf.data(), static_cast<size_t>(n), now_ms, true,
+                spectate_sock, src, buf.data(), static_cast<size_t>(n), now_ms, true, true,
                 [this, sp, now_ms](CccasterMsgType type, const std::vector<uint8_t>& body) {
                     if (type == CccasterMsgType::UdpControl) {
                         uint32_t seq_id = 0u;
@@ -2427,17 +2531,84 @@ struct CccasterNetClient::Impl {
             const bool allow_accept =
                 (status.mode == CccasterClientMode::Host &&
                  status.state == CccasterSessionState::Listening);
-            if (!allow_accept && !(src == peer_ep)) {
+            bool allow_nat_reply = false;
+            if (status.mode != CccasterClientMode::Host &&
+                status.state == CccasterSessionState::Connecting) {
+                if (src.addr_be == peer_ep.addr_be || is_private_lan_ipv4(src.addr_be)) {
+                    allow_nat_reply = true;
+                } else {
+                    for (const PunchTarget& pt : punch_targets) {
+                        if (pt.endpoint.addr_be == src.addr_be) {
+                            allow_nat_reply = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!allow_accept && !allow_nat_reply && !(src == peer_ep)) {
                 continue;
             }
 
             main_link.handle_packet(
-                main_sock, src, buf.data(), static_cast<size_t>(n), now_ms, allow_accept,
+                main_sock, src, buf.data(), static_cast<size_t>(n), now_ms,
+                allow_accept, status.mode == CccasterClientMode::Host,
                 [this, &src, now_ms](CccasterMsgType type, const std::vector<uint8_t>& body) {
                     handle_main_message_locked(type, body, src, now_ms);
                 });
 
             if (!status.active) return;
+        }
+
+        // Send periodic UDP NAT hole-punch probes, LAN subnet broadcasts, and Relay 5-byte probes while waiting.
+        if ((status.state == CccasterSessionState::Listening ||
+             status.state == CccasterSessionState::Connecting)) {
+            if (!punch_targets.empty()) {
+                const std::vector<uint8_t> punch_pkt =
+                    (status.mode != CccasterClientMode::Host && status.state == CccasterSessionState::Connecting)
+                        ? cccaster_encode_packet(
+                              CccasterMsgType::UdpControl,
+                              serialize_udp_control(1u, CccasterUdpControlCode::ConnectRequest))
+                        : std::vector<uint8_t>{0u};
+                for (PunchTarget& pt : punch_targets) {
+                    if (!pt.endpoint.valid()) continue;
+                    if (pt.last_tx_ms == 0u ||
+                        (now_ms >= pt.last_tx_ms && (now_ms - pt.last_tx_ms) >= 150u)) {
+                        pt.last_tx_ms = now_ms;
+                        (void)main_sock.send_to(pt.endpoint, punch_pkt.data(), punch_pkt.size());
+                    }
+                }
+            }
+            if (status.mode != CccasterClientMode::Host &&
+                status.state == CccasterSessionState::Connecting &&
+                !lan_broadcast_targets.empty()) {
+                const std::vector<uint8_t> bcast_pkt = cccaster_encode_packet(
+                    CccasterMsgType::UdpControl,
+                    serialize_udp_control(1u, CccasterUdpControlCode::ConnectRequest));
+                for (PunchTarget& pt : lan_broadcast_targets) {
+                    if (!pt.endpoint.valid()) continue;
+                    if (pt.last_tx_ms == 0u ||
+                        (now_ms >= pt.last_tx_ms && (now_ms - pt.last_tx_ms) >= 250u)) {
+                        pt.last_tx_ms = now_ms;
+                        (void)main_sock.send_to(pt.endpoint, bcast_pkt.data(), bcast_pkt.size());
+                    }
+                }
+            }
+            if (relay_probe.active && relay_probe.endpoint.valid() && !relay_probe.payload.empty()) {
+                if (relay_probe.last_tx_ms == 0u ||
+                    (now_ms >= relay_probe.last_tx_ms && (now_ms - relay_probe.last_tx_ms) >= 50u)) {
+                    relay_probe.last_tx_ms = now_ms;
+                    (void)main_sock.send_to(relay_probe.endpoint,
+                                            relay_probe.payload.data(),
+                                            relay_probe.payload.size());
+                }
+            }
+        } else {
+            if (relay_probe.active) {
+                relay_probe = RelayProbeState{};
+            }
+            if (!lan_broadcast_targets.empty()) {
+                lan_broadcast_targets.clear();
+            }
         }
 
         // GoBackN retransmit & 20000 ms timeout check on active peer link.
@@ -2509,6 +2680,41 @@ bool CccasterNetClient::start_join(const CccasterSessionConfig& config) {
 bool CccasterNetClient::start_spectate(const CccasterSessionConfig& config) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->start_client_common_locked(config, CccasterClientMode::SpectateNetplay);
+}
+
+void CccasterNetClient::add_punch_peer(const std::string& ip, uint16_t port) {
+    if (ip.empty() || port == 0u) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->status.active || !impl_->main_sock.is_open()) return;
+    IpEndpoint ep{};
+    std::string err;
+    if (!resolve_ipv4_endpoint(ip, port, ep, err) || !ep.valid()) return;
+    for (const auto& existing : impl_->punch_targets) {
+        if (existing.endpoint == ep) return;
+    }
+    if (impl_->punch_targets.size() >= 8u) return;
+    impl_->punch_targets.push_back(Impl::PunchTarget{ep, 0u});
+}
+
+void CccasterNetClient::set_relay_probe(const std::string& relay_ip,
+                                        uint16_t relay_port,
+                                        const std::vector<uint8_t>& payload) {
+    if (relay_ip.empty() || relay_port == 0u || payload.empty()) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->status.active || !impl_->main_sock.is_open()) return;
+    IpEndpoint ep{};
+    std::string err;
+    if (!resolve_ipv4_endpoint(relay_ip, relay_port, ep, err) || !ep.valid()) return;
+    impl_->relay_probe.active     = true;
+    impl_->relay_probe.endpoint   = ep;
+    impl_->relay_probe.payload    = payload;
+    impl_->relay_probe.last_tx_ms = 0u;
+}
+
+void CccasterNetClient::clear_relay_probe() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->relay_probe = Impl::RelayProbeState{};
 }
 
 void CccasterNetClient::disconnect() {

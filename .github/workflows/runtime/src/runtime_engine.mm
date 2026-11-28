@@ -5,6 +5,7 @@ extern "C" void* objc_autoreleasePoolPush(void);
 extern "C" void  objc_autoreleasePoolPop(void* pool);
 
 #include "mbaa_recomp/runtime_engine.h"
+#include "mbaa_recomp/cccaster_lobby.h"
 #include "mbaa_recomp/cccaster_protocol.h"
 #include "mbaa_recomp/d3d9_shim.h"
 #include "mbaa_recomp/dispatch.h"
@@ -228,14 +229,26 @@ struct RuntimeEngine::Impl {
     D3D9MetalBridge d3d_bridge;
     bool d3d_initialized = false;
 
-    // CCCaster v3.1 Netplay & full 61-region rollback engine (0 B allocated offline)
+    // CCCaster v3.1 Netplay, Server Lobby & full 61-region rollback engine (0 B allocated offline)
     CccasterNetClient net_client;
+    CccasterLobbyClient lobby_client;
+    CccasterRelayHelper relay_helper;
     NetplayRollbackEngine net_rollback;
 
     std::thread net_thread;
     std::mutex net_thread_mtx;
     std::condition_variable net_thread_cv;
     bool net_thread_stop = false;
+
+    std::thread lobby_thread;
+    std::mutex lobby_thread_mtx;
+    std::condition_variable lobby_thread_cv;
+    bool lobby_thread_stop = false;
+    std::mutex lobby_cfg_mtx;
+    LobbyConfig lobby_cfg{};
+    std::mutex lobby_dispatch_mtx;
+    std::atomic<bool> lobby_match_owned{false};
+    uint64_t last_relay_rearm_ms = 0u;
 
     std::atomic<bool> netplay_active{false};
     std::atomic<NetplayMode> netplay_mode{NetplayMode::Offline};
@@ -349,6 +362,45 @@ struct RuntimeEngine::Impl {
         }
     }
 
+    void start_lobby_poll_thread() {
+        {
+            std::lock_guard<std::mutex> lk(lobby_thread_mtx);
+            if (lobby_thread.joinable() && !lobby_thread_stop) {
+                return;
+            }
+        }
+        stop_lobby_poll_thread();
+        {
+            std::lock_guard<std::mutex> lk(lobby_thread_mtx);
+            lobby_thread_stop = false;
+        }
+        lobby_thread = std::thread([this]() {
+            std::unique_lock<std::mutex> lk(lobby_thread_mtx);
+            while (!lobby_thread_stop) {
+                lk.unlock();
+                lobby_client.poll();
+                relay_helper.poll();
+                lk.lock();
+                lobby_thread_cv.wait_for(lk, std::chrono::milliseconds(10), [this]() {
+                    return lobby_thread_stop;
+                });
+            }
+        });
+    }
+
+    void stop_lobby_poll_thread() {
+        {
+            std::lock_guard<std::mutex> lk(lobby_thread_mtx);
+            lobby_thread_stop = true;
+        }
+        lobby_thread_cv.notify_all();
+        if (lobby_thread.joinable()) {
+            lobby_thread.join();
+        }
+    }
+
+    void process_lobby_events_locked();
+    void stop_netplay_locked();
     bool start_netplay_role(NetplayMode role, const NetplayConfig& config);
     bool step_netplay_frame();
     bool run_resim_burst(uint32_t first_mispred, uint32_t current_frame);
@@ -785,9 +837,10 @@ bool RuntimeEngine::Impl::start_netplay_role(NetplayMode role, const NetplayConf
     netplay_training.store(config.training_mode, std::memory_order_relaxed);
 
     CccasterSessionConfig scfg{};
-    scfg.peer_ip       = config.peer_ip;
-    scfg.port          = config.port;
-    scfg.player_name   = config.player_name.empty() ? std::string("iOS") : config.player_name;
+    scfg.peer_ip         = config.peer_ip;
+    scfg.port            = config.port;
+    scfg.local_bind_port = config.local_bind_port;
+    scfg.player_name     = config.player_name.empty() ? std::string("iOS") : config.player_name;
     scfg.delay_frames  = (config.delay_frames < 0) ? -1 : std::clamp(config.delay_frames, 0, 254);
     scfg.max_rollback  = clamped_rb;
     scfg.training_mode = config.training_mode;
@@ -823,6 +876,142 @@ bool RuntimeEngine::Impl::start_netplay_role(NetplayMode role, const NetplayConf
     return true;
 }
 
+void RuntimeEngine::Impl::process_lobby_events_locked() {
+    std::string probe_ip;
+    uint16_t probe_port = 0u;
+    std::vector<uint8_t> probe_payload;
+    while (relay_helper.pop_udp_probe(probe_ip, probe_port, probe_payload)) {
+        if (netplay_active.load(std::memory_order_acquire)) {
+            net_client.set_relay_probe(probe_ip, probe_port, probe_payload);
+        }
+    }
+
+    std::string tun_ip;
+    uint16_t tun_port = 0u;
+    uint32_t tun_tok = 0u;
+    while (relay_helper.pop_discovered_peer(tun_ip, tun_port, tun_tok)) {
+        if (!tun_ip.empty() && netplay_active.load(std::memory_order_acquire)) {
+            net_client.clear_relay_probe();
+            const uint16_t punch_port = (tun_port != 0u) ? tun_port : kCccasterLobbyMatchPort;
+            net_client.add_punch_peer(tun_ip, punch_port);
+            if (punch_port != kCccasterLobbyMatchPort) {
+                net_client.add_punch_peer(tun_ip, kCccasterLobbyMatchPort);
+            }
+        }
+    }
+
+    LobbyChallengeInfo chal{};
+    while (lobby_client.pop_pending_challenge(chal)) {
+        LobbyConfig lcfg{};
+        {
+            std::lock_guard<std::mutex> clock(lobby_cfg_mtx);
+            lcfg = lobby_cfg;
+        }
+        if (chal.as_host) {
+            if (!netplay_active.load(std::memory_order_acquire) ||
+                netplay_mode.load(std::memory_order_acquire) != NetplayMode::Host) {
+                NetplayConfig ncfg{};
+                ncfg.port          = kCccasterLobbyMatchPort;
+                ncfg.player_name   = lcfg.player_name;
+                ncfg.delay_frames  = lcfg.delay_frames;
+                ncfg.max_rollback  = lcfg.max_rollback;
+                ncfg.training_mode = lcfg.training_mode;
+                bool host_ok = start_netplay_role(NetplayMode::Host, ncfg);
+                if (!host_ok) {
+                    ncfg.port = 0u;
+                    host_ok = start_netplay_role(NetplayMode::Host, ncfg);
+                }
+                if (host_ok) {
+                    lobby_match_owned.store(true, std::memory_order_release);
+                    const uint16_t bound = net_client.status().local_port;
+                    const uint16_t mport = (bound != 0u) ? bound : kCccasterLobbyMatchPort;
+                    last_relay_rearm_ms = CccasterLobbyClient::steady_clock_ms();
+                    (void)relay_helper.start_listen_tunnel(mport);
+                }
+            }
+            if (chal.has_address && netplay_active.load(std::memory_order_acquire)) {
+                net_client.add_punch_peer(chal.peer_ip, chal.peer_port);
+                if (chal.peer_port != kCccasterLobbyMatchPort) {
+                    net_client.add_punch_peer(chal.peer_ip, kCccasterLobbyMatchPort);
+                }
+            }
+        } else if (chal.has_address) {
+            const NetplayMode cur_mode = netplay_mode.load(std::memory_order_acquire);
+            const CccasterSessionStatus cs = net_client.status();
+            const std::string target_str = chal.peer_ip + ":" + std::to_string(chal.peer_port);
+            const bool need_start = !netplay_active.load(std::memory_order_acquire) ||
+                                    cur_mode != NetplayMode::Join ||
+                                    (!cs.connected && cs.peer_addr != target_str);
+            if (need_start) {
+                NetplayConfig ncfg{};
+                ncfg.peer_ip         = chal.peer_ip;
+                ncfg.port            = chal.peer_port;
+                ncfg.local_bind_port = kCccasterLobbyMatchPort;
+                ncfg.player_name     = lcfg.player_name;
+                ncfg.delay_frames    = lcfg.delay_frames;
+                ncfg.max_rollback    = lcfg.max_rollback;
+                ncfg.training_mode   = lcfg.training_mode;
+                bool join_ok = start_netplay_role(NetplayMode::Join, ncfg);
+                if (!join_ok) {
+                    ncfg.local_bind_port = 0u;
+                    join_ok = start_netplay_role(NetplayMode::Join, ncfg);
+                }
+                if (join_ok) {
+                    lobby_match_owned.store(true, std::memory_order_release);
+                    net_client.add_punch_peer(chal.peer_ip, chal.peer_port);
+                    (void)relay_helper.start_connect_tunnel(chal.peer_ip, chal.peer_port);
+                }
+            }
+        }
+    }
+
+    if (lobby_match_owned.load(std::memory_order_acquire)) {
+        if (netplay_active.load(std::memory_order_acquire)) {
+            const CccasterSessionStatus cs = net_client.status();
+            const CccasterLobbyStatus ls = lobby_client.status();
+            if (cs.connected && ls.in_room && !ls.in_match) {
+                (void)lobby_client.notify_match_connected();
+                last_relay_rearm_ms = 0u;
+            } else if (!ls.is_hosting &&
+                       netplay_mode.load(std::memory_order_acquire) == NetplayMode::Host &&
+                       !cs.connected &&
+                       ls.state == LobbyConnState::InRoom &&
+                       !ls.last_error.empty()) {
+                // Server rejected HOST request (`HOST\x1fFalse`)
+                relay_helper.stop();
+                lobby_match_owned.store(false, std::memory_order_release);
+                last_relay_rearm_ms = 0u;
+                stop_netplay_locked();
+            } else if (!cs.active || cs.state == CccasterSessionState::Error ||
+                       cs.state == CccasterSessionState::Offline) {
+                relay_helper.stop();
+                lobby_match_owned.store(false, std::memory_order_release);
+                last_relay_rearm_ms = 0u;
+                stop_netplay_locked();
+                if (ls.in_room) {
+                    (void)lobby_client.notify_match_ended();
+                }
+            } else if (netplay_mode.load(std::memory_order_acquire) == NetplayMode::Host &&
+                       cs.state == CccasterSessionState::Listening &&
+                       !relay_helper.is_active()) {
+                const uint64_t now_ms = CccasterLobbyClient::steady_clock_ms();
+                if (last_relay_rearm_ms == 0u ||
+                    (now_ms >= last_relay_rearm_ms && (now_ms - last_relay_rearm_ms) >= 5000u)) {
+                    last_relay_rearm_ms = now_ms;
+                    const uint16_t mport = (cs.local_port != 0u) ? cs.local_port : kCccasterLobbyMatchPort;
+                    (void)relay_helper.start_listen_tunnel(mport);
+                }
+            }
+        } else {
+            relay_helper.stop();
+            lobby_match_owned.store(false, std::memory_order_release);
+            last_relay_rearm_ms = 0u;
+        }
+    } else {
+        last_relay_rearm_ms = 0u;
+    }
+}
+
 bool RuntimeEngine::Impl::step_netplay_frame() {
     net_client.poll();
     const CccasterSessionStatus cs = net_client.status();
@@ -846,6 +1035,13 @@ bool RuntimeEngine::Impl::step_netplay_frame() {
             }
             in_match_prev = false;
             reset_match_tracking();
+            if (lobby_match_owned.load(std::memory_order_acquire) && !cs.connected) {
+                lobby_match_owned.store(false, std::memory_order_release);
+                last_relay_rearm_ms = 0u;
+                relay_helper.stop();
+                stop_netplay_locked();
+                (void)lobby_client.notify_match_ended();
+            }
         }
         if (d3d_initialized) {
             d3d_bridge.begin_frame();
@@ -1141,12 +1337,16 @@ void RuntimeEngine::step_frame() {
             }
         }
 
-        if (impl_->netplay_active.load(std::memory_order_acquire)) {
-            if (!impl_->step_netplay_frame()) {
+        {
+            std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+            impl_->process_lobby_events_locked();
+            if (impl_->netplay_active.load(std::memory_order_acquire)) {
+                if (!impl_->step_netplay_frame()) {
+                    return;
+                }
+                finish_frame();
                 return;
             }
-            finish_frame();
-            return;
         }
 
         if (impl_->d3d_initialized) {
@@ -1180,54 +1380,65 @@ void RuntimeEngine::resize_drawable(int width, int height) {
 }
 
 bool RuntimeEngine::start_netplay_host(const NetplayConfig& config) {
-    return impl_ ? impl_->start_netplay_role(NetplayMode::Host, config) : false;
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    return impl_->start_netplay_role(NetplayMode::Host, config);
 }
 
 bool RuntimeEngine::start_netplay_join(const NetplayConfig& config) {
-    return impl_ ? impl_->start_netplay_role(NetplayMode::Join, config) : false;
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    return impl_->start_netplay_role(NetplayMode::Join, config);
 }
 
 bool RuntimeEngine::start_netplay_spectate(const NetplayConfig& config) {
-    return impl_ ? impl_->start_netplay_role(NetplayMode::Spectate, config) : false;
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    return impl_->start_netplay_role(NetplayMode::Spectate, config);
 }
 
-void RuntimeEngine::stop_netplay() {
-    if (!impl_) return;
-
-    impl_->stop_net_poll_thread();
-    impl_->netplay_active.store(false, std::memory_order_release);
-    impl_->netplay_in_match.store(false, std::memory_order_release);
-    impl_->netplay_mode.store(NetplayMode::Offline, std::memory_order_release);
-    impl_->resim_abort.store(true, std::memory_order_release);
-    impl_->net_client.disconnect();
+void RuntimeEngine::Impl::stop_netplay_locked() {
+    stop_net_poll_thread();
+    last_relay_rearm_ms = 0u;
+    netplay_active.store(false, std::memory_order_release);
+    netplay_in_match.store(false, std::memory_order_release);
+    netplay_mode.store(NetplayMode::Offline, std::memory_order_release);
+    resim_abort.store(true, std::memory_order_release);
+    net_client.disconnect();
 
     // Wait for any active or timed-out resimulation tick on guest_thread to yield cleanly
     // before mutating resim_steps or restoring guest memory overrides.
     bool guest_yielded = true;
-    if (impl_->initialized.load(std::memory_order_acquire) && impl_->guest_thread.joinable()) {
-        std::unique_lock<std::mutex> lock(impl_->sync_mtx);
-        guest_yielded = impl_->host_cv.wait_for(lock, std::chrono::milliseconds(500), [this]() {
-            return !impl_->frame_in_flight ||
-                   impl_->phase == Impl::StepPhase::GuestYielded ||
-                   impl_->phase == Impl::StepPhase::GuestExited;
+    if (initialized.load(std::memory_order_acquire) && guest_thread.joinable()) {
+        std::unique_lock<std::mutex> lock(sync_mtx);
+        guest_yielded = host_cv.wait_for(lock, std::chrono::milliseconds(500), [this]() {
+            return !frame_in_flight ||
+                   phase == Impl::StepPhase::GuestYielded ||
+                   phase == Impl::StepPhase::GuestExited;
         });
     }
 
     if (guest_yielded) {
-        impl_->resim_active.store(false, std::memory_order_release);
-        impl_->resim_abort.store(false, std::memory_order_release);
-        impl_->resim_steps.clear();
-        impl_->in_match_prev = false;
-        impl_->restore_keybinds_if_saved();
-        if (impl_->mem.in_bounds(kNetFastForwardVa, 4u)) {
-            impl_->mem.w32(kNetFastForwardVa, 0u);
+        resim_active.store(false, std::memory_order_release);
+        resim_abort.store(false, std::memory_order_release);
+        resim_steps.clear();
+        in_match_prev = false;
+        restore_keybinds_if_saved();
+        if (mem.in_bounds(kNetFastForwardVa, 4u)) {
+            mem.w32(kNetFastForwardVa, 0u);
         }
-        impl_->net_rollback.release_session(); // Immediately returns ~19.8 MiB to iOS (0 B offline)
+        net_rollback.release_session(); // Immediately returns ~19.8 MiB to iOS (0 B offline)
     }
     input_set_netplay_override(false);
     audio_rollback_set_tracking(false, 0u);
-    impl_->d3d_bridge.set_skip_render(false);
+    d3d_bridge.set_skip_render(false);
     register_dispatch_netplay_overrides(false);
+}
+
+void RuntimeEngine::stop_netplay() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    impl_->stop_netplay_locked();
 }
 
 NetplayStatus RuntimeEngine::netplay_status() const {
@@ -1266,8 +1477,219 @@ std::string RuntimeEngine::get_local_ipv4() {
     return cccaster_get_local_ipv4();
 }
 
+bool RuntimeEngine::lobby_create_room(const LobbyConfig& config) {
+    if (!impl_) return false;
+    if (!impl_->initialized.load(std::memory_order_acquire) ||
+        !impl_->running.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    if (impl_->lobby_match_owned.exchange(false, std::memory_order_acq_rel)) {
+        impl_->relay_helper.stop();
+        impl_->stop_netplay_locked();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->lobby_cfg_mtx);
+        impl_->lobby_cfg = config;
+    }
+    CccasterLobbyConfig lcfg{};
+    lcfg.server_host = config.server_host;
+    lcfg.server_port = config.server_port;
+    lcfg.player_name = config.player_name;
+    lcfg.is_private  = config.is_private;
+    const bool ok = impl_->lobby_client.create_room(lcfg);
+    if (ok) impl_->start_lobby_poll_thread();
+    return ok;
+}
+
+bool RuntimeEngine::lobby_join_room(const LobbyConfig& config) {
+    if (!impl_) return false;
+    if (!impl_->initialized.load(std::memory_order_acquire) ||
+        !impl_->running.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    if (impl_->lobby_match_owned.exchange(false, std::memory_order_acq_rel)) {
+        impl_->relay_helper.stop();
+        impl_->stop_netplay_locked();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->lobby_cfg_mtx);
+        impl_->lobby_cfg = config;
+    }
+    CccasterLobbyConfig lcfg{};
+    lcfg.server_host = config.server_host;
+    lcfg.server_port = config.server_port;
+    lcfg.player_name = config.player_name;
+    lcfg.room_code   = config.room_code;
+    lcfg.is_private  = config.is_private;
+    const bool ok = impl_->lobby_client.join_room(lcfg);
+    if (ok) impl_->start_lobby_poll_thread();
+    return ok;
+}
+
+bool RuntimeEngine::lobby_refresh_public_rooms(const std::string& server_host, uint16_t server_port) {
+    if (!impl_) return false;
+    if (!impl_->initialized.load(std::memory_order_acquire) ||
+        !impl_->running.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    const bool ok = impl_->lobby_client.request_public_rooms(server_host, server_port);
+    if (ok) impl_->start_lobby_poll_thread();
+    return ok;
+}
+
+bool RuntimeEngine::lobby_host_match() {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    if (impl_->netplay_in_match.load(std::memory_order_acquire)) return false;
+
+    LobbyConfig lcfg{};
+    {
+        std::lock_guard<std::mutex> lk(impl_->lobby_cfg_mtx);
+        lcfg = impl_->lobby_cfg;
+    }
+
+    if (impl_->lobby_match_owned.exchange(false, std::memory_order_acq_rel)) {
+        impl_->relay_helper.stop();
+        impl_->stop_netplay_locked();
+    }
+
+    NetplayConfig ncfg{};
+    ncfg.port          = kCccasterLobbyMatchPort;
+    ncfg.player_name   = lcfg.player_name;
+    ncfg.delay_frames  = lcfg.delay_frames;
+    ncfg.max_rollback  = lcfg.max_rollback;
+    ncfg.training_mode = lcfg.training_mode;
+
+    bool host_ok = impl_->start_netplay_role(NetplayMode::Host, ncfg);
+    if (!host_ok) {
+        ncfg.port = 0u;
+        host_ok = impl_->start_netplay_role(NetplayMode::Host, ncfg);
+    }
+    if (!host_ok) return false;
+
+    const uint16_t bound_port = impl_->net_client.status().local_port;
+    const uint16_t match_port = (bound_port != 0u) ? bound_port : kCccasterLobbyMatchPort;
+    if (!impl_->lobby_client.start_hosting(match_port)) {
+        impl_->stop_netplay_locked();
+        return false;
+    }
+    impl_->lobby_match_owned.store(true, std::memory_order_release);
+    impl_->last_relay_rearm_ms = CccasterLobbyClient::steady_clock_ms();
+    (void)impl_->relay_helper.start_listen_tunnel(match_port);
+    return true;
+}
+
+void RuntimeEngine::lobby_stop_hosting() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    (void)impl_->lobby_client.stop_hosting();
+    impl_->relay_helper.stop();
+    impl_->last_relay_rearm_ms = 0u;
+    if (impl_->lobby_match_owned.exchange(false, std::memory_order_acq_rel) &&
+        !impl_->netplay_in_match.load(std::memory_order_acquire)) {
+        impl_->stop_netplay_locked();
+    }
+}
+
+bool RuntimeEngine::lobby_challenge_player(const std::string& player_name,
+                                           const std::string& addr_port) {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    if (impl_->netplay_in_match.load(std::memory_order_acquire)) return false;
+
+    if (impl_->lobby_match_owned.exchange(false, std::memory_order_acq_rel)) {
+        impl_->relay_helper.stop();
+        impl_->stop_netplay_locked();
+    }
+
+    const bool sent = impl_->lobby_client.challenge_player(player_name, addr_port, kCccasterLobbyMatchPort);
+    if (!sent) return false;
+
+    // Immediately bridge CPREACCEPT UDP Join + Relay connect tunnel when host address is known
+    impl_->process_lobby_events_locked();
+    return true;
+}
+
+void RuntimeEngine::lobby_leave_room() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> dlock(impl_->lobby_dispatch_mtx);
+    impl_->relay_helper.stop();
+    impl_->last_relay_rearm_ms = 0u;
+    impl_->lobby_client.leave_room();
+    impl_->stop_lobby_poll_thread();
+    if (impl_->lobby_match_owned.exchange(false, std::memory_order_acq_rel)) {
+        impl_->stop_netplay_locked();
+    }
+}
+
+void RuntimeEngine::lobby_disconnect() {
+    lobby_leave_room();
+}
+
+LobbyStatus RuntimeEngine::lobby_status() const {
+    LobbyStatus out{};
+    if (!impl_) return out;
+
+    {
+        std::unique_lock<std::mutex> dlock(impl_->lobby_dispatch_mtx, std::try_to_lock);
+        if (dlock.owns_lock()) {
+            impl_->process_lobby_events_locked();
+        }
+    }
+    const CccasterLobbyStatus ls = impl_->lobby_client.status();
+    const NetplayStatus ns = netplay_status();
+
+    out.state           = ls.state;
+    out.connected       = ls.connected;
+    out.in_room         = ls.in_room;
+    out.is_private      = ls.is_private;
+    out.is_hosting      = ls.is_hosting;
+    out.match_active    = impl_->lobby_match_owned.load(std::memory_order_acquire) && ns.active;
+    out.match_connected = ns.connected;
+    out.in_match        = ns.in_match;
+    out.local_match_port = (ns.local_port != 0u) ? ns.local_port : kCccasterLobbyMatchPort;
+    out.server_addr     = ls.server_addr;
+    out.room_code       = ls.room_code;
+    out.player_name     = ls.player_name;
+    out.opponent_name   = !ls.opponent_name.empty() ? ls.opponent_name : ns.peer_name;
+    out.opponent_addr   = !ns.peer_addr.empty() ? ns.peer_addr : ls.opponent_addr;
+    out.players         = ls.players;
+    out.public_rooms    = ls.public_rooms;
+    out.ping_ms         = ns.ping_ms;
+    out.one_way_ms      = ns.one_way_ms;
+    out.delay_frames    = ns.delay_frames;
+    out.max_rollback    = ns.max_rollback;
+    out.current_frame   = ns.current_frame;
+    out.rollback_count  = ns.rollback_count;
+    out.desync_count    = ns.desync_count;
+
+    if (out.match_active && ns.active) {
+        if (ns.in_match || ns.connected) {
+            out.state_label = ns.state_label.empty() ? ls.state_label : ns.state_label;
+        } else if (ls.is_hosting) {
+            out.state_label = "Hosting :" + std::to_string(ns.local_port != 0u ? ns.local_port : kCccasterLobbyMatchPort);
+        } else {
+            out.state_label = ns.state_label.empty() ? ls.state_label : ns.state_label;
+        }
+    } else {
+        out.state_label = ls.state_label;
+    }
+
+    out.last_error = !ls.last_error.empty() ? ls.last_error : ns.last_error;
+    return out;
+}
+
 void RuntimeEngine::shutdown() {
     if (!impl_) return;
+
+    impl_->stop_lobby_poll_thread();
+    impl_->relay_helper.stop();
+    impl_->lobby_client.disconnect();
+    impl_->lobby_match_owned.store(false, std::memory_order_release);
+    impl_->last_relay_rearm_ms = 0u;
 
     impl_->stop_net_poll_thread();
     impl_->netplay_active.store(false, std::memory_order_release);
