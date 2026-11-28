@@ -290,7 +290,12 @@ class TestRuntimeAndIosAudit(unittest.TestCase):
         self.assertEqual(found_assets, [], f"Copyrighted game files found in repo: {found_assets}")
 
     def test_info_plist_and_no_jit_entitlements(self) -> None:
-        info = plistlib.loads((IOS_APP / "Info.plist").read_bytes())
+        plist_bytes = (IOS_APP / "Info.plist").read_bytes()
+        self.assertNotIn(b"\r\n", plist_bytes, "CRLF detected in ios/App/Info.plist")
+        info = plistlib.loads(plist_bytes)
+        local_net_desc = info.get("NSLocalNetworkUsageDescription", "")
+        self.assertIn("CCCaster v3.1 Server Lobby", local_net_desc)
+        self.assertIn("P2P UDP", local_net_desc)
         self.assertIs(info.get("UIFileSharingEnabled"), True)
         self.assertIs(info.get("LSSupportsOpeningDocumentsInPlace"), True)
         self.assertEqual(
@@ -339,6 +344,227 @@ class TestRuntimeAndIosAudit(unittest.TestCase):
                             f"Broken local include '{inc}' at {f.relative_to(REPO_ROOT)}:{lineno}",
                         )
         self.assertGreaterEqual(checked, 29)
+
+    def test_server_lobby_protocol_and_ios_ui_wiring(self) -> None:
+        lobby_h = (RUNTIME_INC / "cccaster_lobby.h").read_text(encoding="utf-8")
+        lobby_cpp = (RUNTIME_SRC / "cccaster_lobby.cpp").read_text(encoding="utf-8")
+        proto_h = (RUNTIME_INC / "cccaster_protocol.h").read_text(encoding="utf-8")
+        proto_cpp = (RUNTIME_SRC / "cccaster_protocol.cpp").read_text(encoding="utf-8")
+        engine_mm = (RUNTIME_SRC / "runtime_engine.mm").read_text(encoding="utf-8")
+
+        # 1. CMakeLists.txt links cccaster_lobby.cpp and all touched files use LF
+        self.assertIn("runtime/src/cccaster_lobby.cpp", self.cmake_txt)
+        for p in (
+            RUNTIME_INC / "cccaster_lobby.h",
+            RUNTIME_SRC / "cccaster_lobby.cpp",
+            RUNTIME_INC / "cccaster_protocol.h",
+            RUNTIME_SRC / "cccaster_protocol.cpp",
+            RUNTIME_INC / "runtime_engine.h",
+            RUNTIME_SRC / "runtime_engine.mm",
+            IOS_APP / "GameViewController.mm",
+            IOS_APP / "Info.plist",
+            REPO_ROOT / "tests" / "test_runtime_and_ios_audit.py",
+        ):
+            self.assertNotIn(b"\r\n", p.read_bytes(), f"CRLF detected in {p.relative_to(REPO_ROOT)}")
+
+        # 2. Ground-truth CCCaster v3.1 Lobby & Relay endpoints + framing tokens
+        for token in (
+            '"150.230.44.244"',
+            "3502u",
+            "46318u",
+            '"melty.argoneus.com"',
+            "3939u",
+            "\\x1f",
+            "\\x1e",
+        ):
+            self.assertIn(token, lobby_h, f"Missing ground-truth constant {token} in cccaster_lobby.h")
+
+        for wire_tok in (
+            '"CCREATE,"',
+            '"CJOIN,"',
+            '"LIST,none"',
+            '"CLOBBY,none"',
+            '"CLIST,none"',
+            '"HOST,"',
+            '"CCHAL,"',
+            '"CPREACCEPT,"',
+            '"CACCEPT,"',
+            '"UNHOST,none"',
+            '"CEND,"',
+            '"PINGTEST"',
+            '"CERROR"',
+            '"CJOINF"',
+            '"MatchInfo"',
+            '"TunInfo"',
+        ):
+            self.assertIn(wire_tok, lobby_cpp, f"Missing CCCaster lobby/relay wire token {wire_tok}")
+
+        # Verify critical Lobby & Relay bug fixes remain intact
+        self.assertIn("target_name", lobby_h)
+        self.assertIn("host_accepted", lobby_h)
+        self.assertIn("peer_port", lobby_h)
+        self.assertIn("encode_relay_udp_probe", lobby_h)
+        self.assertIn("pop_udp_probe", lobby_h)
+        self.assertIn("pop_discovered_peer", lobby_h)
+        self.assertRegex(
+            lobby_cpp,
+            r'std::string\s+format_lobby_list_public\(\)\s*\{[^}]*"CLIST,none"',
+        )
+        self.assertRegex(
+            lobby_cpp,
+            r'std::string\s+format_lobby_refresh_room\([^)]*\)\s*\{[^}]*"CLOBBY,none"',
+        )
+        self.assertNotIn(
+            'rx_buffer.clear();\n\n    static constexpr',
+            lobby_cpp,
+            "Unconditional rx_buffer.clear() in split_lobby_tcp_frames drops partial TCP segments",
+        )
+        self.assertIn("waiting_cchal_host", lobby_cpp)
+        self.assertIn("notify_match_connected", lobby_cpp)
+        self.assertIn("set_relay_probe", proto_h)
+        self.assertIn("clear_relay_probe", proto_h)
+        self.assertIn("set_relay_probe", proto_cpp)
+        self.assertIn("clear_relay_probe", proto_cpp)
+        self.assertIn("local_match_port", self.runtime_engine_h)
+        self.assertIn("std::try_to_lock", engine_mm)
+        self.assertIn("stop_netplay_locked", engine_mm)
+        self.assertIn("_lastPublicRoomsSignature = nil;", self.gvc_mm)
+        self.assertIn("_lastPlayersSignature = nil;", self.gvc_mm)
+        self.assertIn("st.local_match_port", self.gvc_mm)
+
+        # Ensure Apple SO_NOSIGPIPE safety on TCP/UDP sockets and zero stale ip_be field
+        self.assertIn("SO_NOSIGPIPE", lobby_cpp)
+        self.assertIn("local_bind_port", proto_h)
+        self.assertIn("add_punch_peer", proto_h)
+        self.assertIn("add_punch_peer", proto_cpp)
+        self.assertNotIn("ip_be", proto_cpp)
+
+        # 3. RuntimeEngine header & .mm implement Server Lobby API and relay/punch hooks
+        lobby_methods = (
+            "lobby_create_room(",
+            "lobby_join_room(",
+            "lobby_refresh_public_rooms(",
+            "lobby_host_match(",
+            "lobby_stop_hosting(",
+            "lobby_challenge_player(",
+            "lobby_leave_room(",
+            "lobby_disconnect(",
+            "lobby_status(",
+        )
+        for m in lobby_methods:
+            self.assertIn(m, self.runtime_engine_h, f"Missing {m} in runtime_engine.h")
+            self.assertIn(m, engine_mm, f"Missing {m} in runtime_engine.mm")
+
+        # 4. iOS UI exposes ONLY Server Lobby (no raw IP:Port Netplay panel/button)
+        self.assertIn("Server Lobby (CCCaster v3.1)", self.gvc_mm)
+        for call in (
+            "->lobby_create_room(",
+            "->lobby_join_room(",
+            "->lobby_refresh_public_rooms(",
+            "->lobby_host_match(",
+            "->lobby_stop_hosting(",
+            "->lobby_challenge_player(",
+            "->lobby_leave_room(",
+            "->lobby_disconnect(",
+            "->lobby_status()",
+        ):
+            self.assertIn(call, self.gvc_mm, f"GameViewController.mm missing {call}")
+
+        for removed_ui in (
+            "Online Netplay (CCCaster v3.1)",
+            "netplayPanelView",
+            "netplayModeControl",
+            "netplayIPField",
+            "netplayPortField",
+            "start_netplay_host",
+            "start_netplay_join",
+            "start_netplay_spectate",
+        ):
+            self.assertNotIn(removed_ui, self.gvc_mm, f"Old raw Netplay UI symbol still present: {removed_ui}")
+
+        # 5. Round 2 fixes: Relay 'U'/'T' tags, bare port arg, seqId=1 punch, 50ms relay probe,
+        #    SO_BROADCAST LAN fallback, '|' padding split, CACCEPT, CCHAL OK guard,
+        #    CLIST player count, CCREATE tail guard, Error state, relay fallback order & auto-rearm.
+        self.assertIn("is_udp ? static_cast<uint8_t>('U') : static_cast<uint8_t>('T')", lobby_cpp)
+        self.assertIn("is_udp ? 'U' : 'T'", lobby_cpp)
+        self.assertNotIn("is_udp ? static_cast<uint8_t>('T') : static_cast<uint8_t>('U')", lobby_cpp)
+        self.assertNotIn("is_udp ? 'T' : 'U'", lobby_cpp)
+
+        m_addr_arg = re.search(
+            r"std::string\s+format_lobby_addr_arg\s*\([^)]*\)\s*\{(?P<body>.*?)\n\}",
+            lobby_cpp,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_addr_arg)
+        self.assertNotIn('":" +', m_addr_arg.group("body"))
+        self.assertIn("return std::to_string(static_cast<unsigned>(p));", m_addr_arg.group("body"))
+
+        self.assertIn("serialize_udp_control(1u, CccasterUdpControlCode::ConnectRequest)", proto_cpp)
+        self.assertRegex(
+            proto_cpp,
+            r"now_ms\s*-\s*relay_probe\.last_tx_ms\)\s*>=\s*50u",
+        )
+        self.assertNotRegex(
+            proto_cpp,
+            r"now_ms\s*-\s*relay_probe\.last_tx_ms\)\s*>=\s*100u",
+        )
+
+        for lan_sym in (
+            "enable_broadcast()",
+            "SO_BROADCAST",
+            "is_private_lan_ipv4",
+            "collect_lan_broadcast_endpoints",
+            "lan_broadcast_targets",
+        ):
+            self.assertIn(lan_sym, proto_cpp, f"Missing LAN broadcast symbol {lan_sym} in cccaster_protocol.cpp")
+        self.assertIn("is_private_lan_ipv4(src.addr_be)", proto_cpp)
+        self.assertIn("allow_connect_request", proto_cpp)
+
+        self.assertIn("void split_player_name_and_tag(", lobby_cpp)
+        self.assertIn("split_player_name_and_tag(sub[0], entry.name, inline_tag);", lobby_cpp)
+        self.assertIn("split_player_name_and_tag(sub[0], p1, p1_tag);", lobby_cpp)
+        self.assertIn('inline_tag.empty() ? std::string("Waiting") : inline_tag', lobby_cpp)
+
+        self.assertIn('format_lobby_accept(const std::string& target_name = "")', lobby_h)
+        m_notify_conn = re.search(
+            r"bool\s+CccasterLobbyClient::notify_match_connected\s*\(\)\s*\{(?P<body>.*?)\n\}",
+            lobby_cpp,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_notify_conn)
+        self.assertIn('format_lobby_accept("")', m_notify_conn.group("body"))
+        self.assertIn("impl_->status.is_hosting  = false;", m_notify_conn.group("body"))
+
+        self.assertIn('iequals_ascii(s0, "OK")', lobby_cpp)
+        m_chal = re.search(
+            r"bool\s+CccasterLobbyClient::challenge_player\s*\([^)]*\)\s*\{(?P<body>.*?)\n\}",
+            lobby_cpp,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_chal)
+        self.assertIn("display_name", m_chal.group("body"))
+        self.assertIn("send_target", m_chal.group("body"))
+
+        self.assertIn('" player"', lobby_cpp)
+        self.assertIn('" players"', lobby_cpp)
+        self.assertIn('tokens[0] == "CCREATE"', lobby_cpp)
+        self.assertIn("status.state       = LobbyConnState::Error;", lobby_cpp)
+        self.assertLess(lobby_cpp.index("#include <cerrno>"), lobby_cpp.index("#if defined(_WIN32)"))
+
+        m_relay_start = re.search(
+            r"bool\s+start_control_locked\s*\([^)]*\)\s*\{(?P<body>.*?)\n\s*\}",
+            lobby_cpp,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_relay_start)
+        relay_body = m_relay_start.group("body")
+        self.assertLess(
+            relay_body.index("kCccasterFallbackRelayIp"),
+            relay_body.index("kCccasterBackupRelayHost"),
+        )
+        self.assertIn("last_relay_rearm_ms", engine_mm)
+        self.assertIn("!relay_helper.is_active()", engine_mm)
+        self.assertIn("5000u", engine_mm)
 
 
 if __name__ == "__main__":
