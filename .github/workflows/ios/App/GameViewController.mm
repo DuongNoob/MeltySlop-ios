@@ -1269,9 +1269,10 @@ static NSString* LobbyStateName(const mbaa_recomp::LobbyStatus& st) {
 
 - (void)rebuildPlayersList:(const mbaa_recomp::LobbyStatus&)st {
     NSMutableString* sig = [NSMutableString string];
-    [sig appendFormat:@"self=%@|h=%d|m=%d|st=%d|",
+    [sig appendFormat:@"self=%@|h=%d|c=%d|m=%d|st=%d|",
                       LobbyNSString(st.player_name),
                       st.is_hosting ? 1 : 0,
+                      st.match_connected ? 1 : 0,
                       st.in_match ? 1 : 0,
                       (int)st.state];
     for (const auto& p : st.players) {
@@ -1300,8 +1301,8 @@ static NSString* LobbyStateName(const mbaa_recomp::LobbyStatus& st) {
         return;
     }
 
-    const BOOL busyLocally = st.is_hosting || st.in_match ||
-                             (st.state == mbaa_recomp::LobbyConnState::Challenging);
+    const BOOL busyForNewChal = st.is_hosting || st.in_match || st.match_connected ||
+                                (st.state == mbaa_recomp::LobbyConnState::Challenging);
 
     for (const auto& p : st.players) {
         NSString* nameStr = LobbyNSString(p.name);
@@ -1310,8 +1311,9 @@ static NSString* LobbyStateName(const mbaa_recomp::LobbyStatus& st) {
         NSString* statusStr = LobbyNSString(p.status_label.empty() ? "Waiting" : p.status_label);
         const BOOL isSelf = (!p.target_name.empty() && p.target_name == st.player_name) ||
                             (p.name == st.player_name);
+        const BOOL canJoinHost = !isSelf && p.is_hosting && !st.in_match && !st.match_connected;
         const BOOL isWaitingPeer = !p.is_hosting && p.addr_port.empty();
-        const BOOL canChallenge = !isSelf && !busyLocally && (p.is_hosting || isWaitingPeer);
+        const BOOL canChallenge = canJoinHost || (!isSelf && !busyForNewChal && isWaitingPeer);
 
         UIView* row = [[UIView alloc] init];
         row.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
@@ -1425,6 +1427,9 @@ static NSString* LobbyStateName(const mbaa_recomp::LobbyStatus& st) {
             }
             [text appendFormat:@"Frame: %u  Rollbacks: %u  Desyncs: %u", (unsigned)st.current_frame,
                                (unsigned)st.rollback_count, (unsigned)st.desync_count];
+            if (st.match_connected && !st.in_match) {
+                [text appendString:@"\nReady! Close -> Resume -> VS Mode"];
+            }
         }
         if (!st.last_error.empty()) {
             [text appendFormat:@"%sError: %@", text.length ? "\n" : "", LobbyNSString(st.last_error)];
