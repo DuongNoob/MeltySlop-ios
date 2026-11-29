@@ -406,7 +406,11 @@ bool parse_lobby_ipv4_and_port(const std::string& text,
         return false;
     }
 
-    const std::string host_part = trim_ascii(s.substr(0u, colon));
+    std::string host_part = trim_ascii(s.substr(0u, colon));
+    while (!host_part.empty() && host_part.back() == ':') {
+        host_part.pop_back();
+    }
+    host_part = trim_ascii(host_part);
     const std::string port_part = trim_ascii(s.substr(colon + 1u));
     size_t p = 0u;
     if (!parse_nonneg_count(port_part, p) || p == 0u || p > 65535u) {
@@ -518,9 +522,11 @@ LobbyPlayerEntry parse_lobby_player_tuple(const std::string& token) {
         uint16_t port = 0u;
         if (!s1.empty() && !iequals_ascii(s1, "None")) {
             if (parse_lobby_ipv4_and_port(s1, ip, port, 0u) && !ip.empty() && port != 0u) {
-                entry.addr_port    = s1;
+                const std::string normalized_addr =
+                    ip + ":" + std::to_string(static_cast<unsigned>(port));
+                entry.addr_port    = normalized_addr;
                 entry.is_hosting   = true;
-                entry.status_label = "Hosting " + s1;
+                entry.status_label = "Hosting " + normalized_addr;
             } else {
                 entry.addr_port    = s1;
                 entry.is_hosting   = false;
