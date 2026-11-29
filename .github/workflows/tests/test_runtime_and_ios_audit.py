@@ -565,6 +565,8 @@ class TestRuntimeAndIosAudit(unittest.TestCase):
         self.assertIn("last_relay_rearm_ms", engine_mm)
         self.assertIn("!relay_helper.is_active()", engine_mm)
         self.assertIn("5000u", engine_mm)
+        self.assertIn("host_part.back() == ':'", lobby_cpp)
+        self.assertIn("canJoinHost", self.gvc_mm)
 
 
 if __name__ == "__main__":
