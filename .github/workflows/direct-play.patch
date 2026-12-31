@@ -1,0 +1,1020 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a88ee84..20cbff7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,6 +13,7 @@ option(MBAA_BUILD_RECOMP_APP "Link lifted C++20 game sources from build_gen/" ON
+ 
+ # Portable C++20 runtime & software DXT1-5 / HLE library
+ set(MBAA_RUNTIME_CORE_SOURCES
++    runtime/src/direct_play.cpp
+     runtime/src/guest_memory.cpp
+     runtime/src/dispatch.cpp
+     runtime/src/hle_crt.cpp
+@@ -42,6 +43,11 @@ target_include_directories(mbaa_runtime
+ )
+ 
+ target_compile_features(mbaa_runtime PUBLIC cxx_std_20)
++if(WIN32)
++    target_link_libraries(mbaa_runtime PUBLIC ws2_32)
++else()
++    target_compile_options(mbaa_runtime PUBLIC -ffp-contract=off)
++endif()
+ 
+ if(MSVC)
+     target_compile_definitions(mbaa_runtime PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+diff --git a/ios/App/GameViewController.mm b/ios/App/GameViewController.mm
+index 2396435..d31f548 100644
+--- a/ios/App/GameViewController.mm
++++ b/ios/App/GameViewController.mm
+@@ -6,11 +6,14 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ 
+ #include "mbaa_recomp/hle_input.h"
++#include "mbaa_recomp/direct_play.h"
+ #include "mbaa_recomp/runtime_engine.h"
+ 
+ #include <memory>
+ #include <string>
+ 
++using Direct = mbaa_recomp::DirectPlay;
++
+ @interface GameViewController () <TouchOverlayViewDelegate>
+ 
+ @property (nonatomic, strong) MTKView* metalView;
+@@ -20,6 +23,15 @@
+ @property (nonatomic, strong) UIView* pauseOverlayView;
+ @property (nonatomic, strong) UITextView* pauseDebugTextView;
+ @property (nonatomic, strong) UIButton* debugCopyButton;
++@property (nonatomic, strong) UIView* directMenu;
++@property (nonatomic, strong) UILabel* directMessage;
++@property (nonatomic, strong) UILabel* directHUD;
++@property (nonatomic, strong) UIButton* addressButton;
++@property (nonatomic, strong) UIButton* hostButton;
++@property (nonatomic, strong) UIButton* joinButton;
++@property (nonatomic, strong) UIButton* leaveButton;
++@property (nonatomic, strong) NSTimer* directTimer;
++@property (nonatomic, copy) NSString* localAddress;
+ 
+ @property (nonatomic, assign) BOOL assetsReady;
+ @property (nonatomic, assign) BOOL engineStarted;
+@@ -30,6 +42,7 @@
+ @end
+ 
+ @implementation GameViewController {
++    Direct _direct;
+     std::unique_ptr<mbaa_recomp::RuntimeEngine> _engine;
+ }
+ 
+@@ -41,6 +54,7 @@
+ 
+     [self setupMetalView];
+     [self setupTouchOverlay];
++    [self setupDirectMenu];
+     [self setupPauseOverlay];
+     [self setupOnboardingView];
+ 
+@@ -88,10 +102,12 @@
+ 
+ - (void)setPausedBySystem:(BOOL)paused {
+     _pausedBySystem = paused;
+-    self.metalView.paused = (paused || _pausedByUser || !_assetsReady);
++    self.metalView.paused = (paused || _pausedByUser || !_assetsReady || !_engineStarted);
+ }
+ 
+ - (void)shutdownEngine {
++    [_directTimer invalidate];
++    _direct.stop();
+     if (_engine && _engineStarted) {
+         _engine->shutdown();
+         _engineStarted = NO;
+@@ -236,8 +252,10 @@
+     if (missing.count == 0) {
+         _assetsReady = YES;
+         _onboardingView.hidden = YES;
+-        _touchOverlay.hidden = NO;
+-        [self bootRuntimeEngineIfNeeded];
++        if (!_engineStarted) {
++            _directMenu.hidden = NO;
++            [self refreshAddress];
++        }
+     } else {
+         _assetsReady = NO;
+         _metalView.paused = YES;
+@@ -251,9 +269,180 @@
+     (void)note;
+     if (!_assetsReady) {
+         [self checkBYOCAssetsAndBootIfReady];
++    } else if (!_directMenu.hidden) {
++        [self refreshAddress];
++    }
++}
++
++#pragma mark - Direct Play (before the first guest frame)
++
++- (UIButton*)directButton:(NSString*)title action:(SEL)action color:(UIColor*)color {
++    UIButton* button = [UIButton buttonWithType:UIButtonTypeSystem];
++    UIButtonConfiguration* cfg = [UIButtonConfiguration filledButtonConfiguration];
++    cfg.title = title;
++    cfg.baseBackgroundColor = color;
++    cfg.baseForegroundColor = UIColor.whiteColor;
++    cfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
++    button.configuration = cfg;
++    [button.heightAnchor constraintEqualToConstant:42].active = YES;
++    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
++    return button;
++}
++
++- (void)setupDirectMenu {
++    _directMenu = [[UIView alloc] initWithFrame:self.view.bounds];
++    _directMenu.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
++    _directMenu.backgroundColor = [UIColor colorWithRed:0.035 green:0.055 blue:0.105 alpha:1];
++    _directMenu.hidden = YES;
++    [self.view addSubview:_directMenu];
++    UIStackView* card = [[UIStackView alloc] init];
++    card.axis = UILayoutConstraintAxisVertical;
++    card.spacing = 10;
++    card.translatesAutoresizingMaskIntoConstraints = NO;
++    [_directMenu addSubview:card];
++    [NSLayoutConstraint activateConstraints:@[
++        [card.centerXAnchor constraintEqualToAnchor:_directMenu.centerXAnchor],
++        [card.centerYAnchor constraintEqualToAnchor:_directMenu.centerYAnchor],
++        [card.widthAnchor constraintEqualToConstant:440]
++    ]];
++    UILabel* title = [[UILabel alloc] init];
++    title.text = @"MBAACC  /  DIRECT PLAY";
++    title.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
++    title.textAlignment = NSTextAlignmentCenter;
++    title.textColor = UIColor.whiteColor;
++    [card addArrangedSubview:title];
++    UIColor* dark = [UIColor colorWithWhite:1 alpha:0.11];
++    _addressButton = [self directButton:@"IPv4" action:@selector(copyAddress) color:dark];
++    [card addArrangedSubview:_addressButton];
++    _directMessage = [[UILabel alloc] init];
++    _directMessage.textAlignment = NSTextAlignmentCenter;
++    _directMessage.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
++    _directMessage.textColor = [UIColor colorWithRed:0.77 green:0.86 blue:1 alpha:1];
++    _directMessage.numberOfLines = 3;
++    [_directMessage.heightAnchor constraintEqualToConstant:54].active = YES;
++    [card addArrangedSubview:_directMessage];
++    _hostButton = [self directButton:@"Host  ·  P1" action:@selector(startHost) color:UIColor.systemBlueColor];
++    _joinButton = [self directButton:@"Join  ·  P2" action:@selector(askAddress) color:UIColor.systemIndigoColor];
++    UIStackView* row = [[UIStackView alloc] initWithArrangedSubviews:@[_hostButton,_joinButton]];
++    row.distribution = UIStackViewDistributionFillEqually;
++    row.spacing = 10;
++    [card addArrangedSubview:row];
++    [card addArrangedSubview:[self directButton:@"Chơi offline" action:@selector(startOffline) color:dark]];
++    [self showDirectChoices];
++
++    _directHUD = [[UILabel alloc] init];
++    _directHUD.translatesAutoresizingMaskIntoConstraints = NO;
++    _directHUD.textColor = UIColor.whiteColor;
++    _directHUD.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
++    _directHUD.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
++    _directHUD.hidden = YES;
++    [self.view addSubview:_directHUD];
++    [NSLayoutConstraint activateConstraints:@[
++        [_directHUD.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
++        [_directHUD.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:3]
++    ]];
++}
++
++- (void)refreshAddress {
++    const auto vpn = Direct::local_ip(true);
++    const auto ip = vpn.empty() ? Direct::local_ip(false) : vpn;
++    _localAddress = [NSString stringWithUTF8String:ip.c_str()];
++    UIButtonConfiguration* cfg = _addressButton.configuration;
++    cfg.title = ip.empty() ? @"Xem IPv4 trong ứng dụng Tailscale" :
++        [NSString stringWithFormat:@"%@  %@   ·   Sao chép", vpn.empty() ? @"Wi-Fi" : @"VPN", _localAddress];
++    _addressButton.configuration = cfg;
++    _addressButton.enabled = !ip.empty();
++}
++
++- (void)copyAddress {
++    if (_localAddress.length) {
++        UIPasteboard.generalPasteboard.string = _localAddress;
++        _directMessage.text = @"Đã chép IP. Gửi cho người chơi P2.\nNếu khác Wi-Fi, hãy dùng địa chỉ 100.x trong Tailscale.";
++    }
++}
++
++- (void)showDirectChoices {
++    [_directTimer invalidate];
++    _directTimer = nil;
++    _joinButton.enabled = YES;
++    UIButtonConfiguration* cfg = _hostButton.configuration;
++    cfg.title = @"Host  ·  P1";
++    _hostButton.configuration = cfg;
++    _directMessage.text = @"Cả hai cần cùng bản Direct và cùng mạng Tailscale hoặc Wi-Fi.\nP1 chọn Host, P2 nhập IPv4 của P1.";
++}
++
++- (void)pollConnection {
++    if (_pausedBySystem || _engineStarted) return;
++    _direct.poll();
++    if (_direct.state() == Direct::State::Failed) {
++        [self showDirectChoices];
++        _directMessage.text = [NSString stringWithUTF8String:_direct.error().c_str()];
++        _direct.stop();
++    } else if (_direct.state() == Direct::State::Ready) {
++        [_directTimer invalidate];
++        _directTimer = nil;
++        [self bootRuntimeEngineIfNeeded];
+     }
+ }
+ 
++- (void)waitForOpponent {
++    _joinButton.enabled = NO;
++    UIButtonConfiguration* cfg = _hostButton.configuration;
++    cfg.title = @"Hủy kết nối";
++    _hostButton.configuration = cfg;
++    _directMessage.text = _direct.hosting() ? @"Đang chờ P2 trên UDP 46318…\nChỉ dùng trên mạng tin cậy." : @"Đang kết nối đến Host…";
++    __weak GameViewController* weakSelf = self;
++    _directTimer = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer* timer) {
++        [weakSelf pollConnection];
++    }];
++    [self pollConnection];
++}
++
++- (void)startHost {
++    if (_directTimer) {
++        _direct.stop();
++        [self showDirectChoices];
++        return;
++    }
++    [self refreshAddress];
++    _direct.host();
++    [self waitForOpponent];
++}
++
++- (void)askAddress {
++    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Join  ·  P2"
++        message:@"Nhập IPv4 của Host (UDP 46318)" preferredStyle:UIAlertControllerStyleAlert];
++    [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
++        field.placeholder = @"100.x.x.x";
++        field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
++        field.text = [NSUserDefaults.standardUserDefaults stringForKey:@"directLastIP"];
++        field.clearButtonMode = UITextFieldViewModeAlways;
++    }];
++    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
++    __weak UIAlertController* form = alert;
++    [alert addAction:[UIAlertAction actionWithTitle:@"Join" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
++        NSString* ip = [form.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
++        if (self->_direct.join(ip.UTF8String ?: "")) {
++            [NSUserDefaults.standardUserDefaults setObject:ip forKey:@"directLastIP"];
++        }
++        [self waitForOpponent];
++    }]];
++    [self presentViewController:alert animated:YES completion:nil];
++}
++
++- (void)startOffline {
++    _direct.stop();
++    [self showDirectChoices];
++    [self bootRuntimeEngineIfNeeded];
++}
++
++- (void)leaveMatch {
++    _direct.stop();
++    _directHUD.hidden = YES;
++    _leaveButton.hidden = YES;
++    [self onResumeTapped];
++}
++
+ #pragma mark - Onboarding UI (Bilingual Vietnamese / English)
+ 
+ - (void)setupOnboardingView {
+@@ -365,7 +554,7 @@
+     _pauseDebugTextView.layer.cornerRadius = 8.0;
+     _pauseDebugTextView.textContainerInset = UIEdgeInsetsMake(6, 6, 6, 6);
+     _pauseDebugTextView.text = @"Waiting for RuntimeEngine telemetry...";
+-    [_pauseDebugTextView.heightAnchor constraintEqualToConstant:125.0].active = YES;
++    [_pauseDebugTextView.heightAnchor constraintEqualToConstant:94.0].active = YES;
+     [card addArrangedSubview:_pauseDebugTextView];
+ 
+     UIButton* resumeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+@@ -399,7 +588,12 @@
+     trimCfg.contentInsets = NSDirectionalEdgeInsetsMake(8, 14, 8, 14);
+     trimBtn.configuration = trimCfg;
+     [trimBtn addTarget:self action:@selector(onTrimMemoryTapped) forControlEvents:UIControlEventTouchUpInside];
+-    [card addArrangedSubview:trimBtn];
++    _leaveButton = [self directButton:@"Ngắt kết nối" action:@selector(leaveMatch) color:UIColor.systemRedColor];
++    _leaveButton.hidden = YES;
++    UIStackView* bottom = [[UIStackView alloc] initWithArrangedSubviews:@[trimBtn, _leaveButton]];
++    bottom.spacing = 8;
++    bottom.distribution = UIStackViewDistributionFillEqually;
++    [card addArrangedSubview:bottom];
+ 
+     [self.view addSubview:_pauseOverlayView];
+ }
+@@ -463,7 +657,11 @@
+     _engine = std::make_unique<mbaa_recomp::RuntimeEngine>();
+     std::string assetsUtf8 = _resolvedAssetsDir ? _resolvedAssetsDir.UTF8String : "";
+ 
+-    if (!_engine->init(assetsUtf8, (__bridge void*)metalLayer, width, height)) {
++    const BOOL online = _direct.state() == Direct::State::Ready;
++    _directMenu.hidden = YES;
++    if (!_engine->init(assetsUtf8, (__bridge void*)metalLayer, width, height, online ? &_direct : nullptr)) {
++        _direct.stop();
++        [self showDirectChoices];
+         std::string errMsg = _engine->last_error();
+         _assetsReady = NO;
+         _onboardingView.hidden = NO;
+@@ -477,6 +675,10 @@
+     }
+ 
+     _engineStarted = YES;
++    _touchOverlay.hidden = NO;
++    _directHUD.hidden = !online;
++    _leaveButton.hidden = !online;
++    _directHUD.text = _direct.hosting() ? @"  P1  ·  Chọn VS  ·  4F  " : @"  P2  ·  Chờ P1 chọn VS  ·  4F  ";
+     _metalView.paused = (_pausedBySystem || _pausedByUser);
+     [self updateViewportAndOverlayLayout];
+ }
+@@ -493,6 +695,22 @@
+         return;
+     }
+     _engine->step_frame();
++    if (_direct.state() == Direct::State::Failed) {
++        NSString* reason = [NSString stringWithUTF8String:_direct.error().c_str()];
++        _direct.stop();
++        _directHUD.hidden = YES;
++        _leaveButton.hidden = YES;
++        _pausedByUser = YES;
++        self.metalView.paused = YES;
++        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Đã ngắt Direct Play"
++            message:[reason stringByAppendingString:@"\nMở lại ứng dụng để tạo phiên mới."] preferredStyle:UIAlertControllerStyleAlert];
++        [alert addAction:[UIAlertAction actionWithTitle:@"Tiếp tục offline" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
++            [self onResumeTapped];
++        }]];
++        [self presentViewController:alert animated:YES completion:nil];
++    } else if (_direct.state() == Direct::State::Playing && _direct.frame() >= 300 && _direct.frame() % 60 == 0) {
++        _directHUD.text = _direct.hosting() ? @"  P1  ·  Direct  ·  4F  " : @"  P2  ·  Direct  ·  4F  ";
++    }
+ }
+ 
+ #pragma mark - TouchOverlayViewDelegate
+diff --git a/ios/App/Info.plist b/ios/App/Info.plist
+index 7c6410a..9c55a7d 100644
+--- a/ios/App/Info.plist
++++ b/ios/App/Info.plist
+@@ -5,7 +5,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>MBAACC</string>
++	<string>MBAACC Direct</string>
+ 	<key>CFBundleExecutable</key>
+ 	<string>$(EXECUTABLE_NAME)</string>
+ 	<key>CFBundleIdentifier</key>
+@@ -17,11 +17,13 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>1.0.7</string>
++	<string>1.0.8</string>
+ 	<key>CFBundleVersion</key>
+ 	<string>1</string>
+ 	<key>LSRequiresIPhoneOS</key>
+ 	<true/>
++	<key>NSLocalNetworkUsageDescription</key>
++	<string>Kết nối với bạn chơi qua Tailscale hoặc Wi-Fi bằng UDP 46318.</string>
+ 	<key>UIFileSharingEnabled</key>
+ 	<true/>
+ 	<key>LSSupportsOpeningDocumentsInPlace</key>
+diff --git a/ios/project.yml b/ios/project.yml
+index 9061a99..74472b0 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -26,7 +26,7 @@ targets:
+     settings:
+       base:
+         PRODUCT_NAME: MBAACC
+-        PRODUCT_BUNDLE_IDENTIFIER: com.mbaacc.recomp.ios
++        PRODUCT_BUNDLE_IDENTIFIER: com.mbaacc.recomp.ios.direct
+         INFOPLIST_FILE: App/Info.plist
+         CODE_SIGN_ENTITLEMENTS: App/MBAACCRecomp.entitlements
+         HEADER_SEARCH_PATHS:
+@@ -41,6 +41,7 @@ targets:
+           - "$(inherited)"
+           - "-O2"
+           - "-fexceptions"
++          - "-ffp-contract=off"
+         OTHER_LDFLAGS:
+           - "$(inherited)"
+           - "-liconv"
+diff --git a/runtime/include/mbaa_recomp/direct_play.h b/runtime/include/mbaa_recomp/direct_play.h
+new file mode 100644
+index 0000000..1b5800e
+--- /dev/null
++++ b/runtime/include/mbaa_recomp/direct_play.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <string>
++
++namespace mbaa_recomp {
++
++// One owner (the main thread). Polling never waits for a datagram.
++class DirectPlay {
++public:
++    enum class State { Idle, Listening, Connecting, Ready, Playing, Failed };
++    struct Pair { uint16_t p1 = 0, p2 = 0; };
++    static constexpr uint16_t port = 46318;
++    static constexpr uint32_t delay = 4;
++
++    DirectPlay();
++    ~DirectPlay();
++    bool host(uint16_t local_port = port);
++    bool join(const std::string& ip, uint16_t remote_port = port);
++    void poll();
++    // Called at a guest frame boundary. A false result keeps the guest asleep.
++    bool next(uint16_t buttons, uint32_t signature, Pair& pair);
++    void stop();
++    State state() const;
++    bool hosting() const;
++    uint32_t frame() const;
++    uint32_t start_time() const;
++    uint16_t local_port() const;
++    const std::string& error() const;
++    static std::string local_ip(bool vpn);
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++};
++
++} // namespace mbaa_recomp
+diff --git a/runtime/include/mbaa_recomp/hle_crt.h b/runtime/include/mbaa_recomp/hle_crt.h
+index a2fcaaa..5a826c5 100644
+--- a/runtime/include/mbaa_recomp/hle_crt.h
++++ b/runtime/include/mbaa_recomp/hle_crt.h
+@@ -14,6 +14,9 @@
+ 
+ namespace mbaa_recomp {
+ 
++// Zero restores the normal offline wall clock.
++void set_direct_game_time(uint32_t seconds);
++
+ /// Dynamic dispatcher for any CRT VA in 0x004E00D0..0x0051AFFF.
+ void hle_crt_dispatch(CpuContext& ctx, GuestMemory& mem, uint32_t va);
+ 
+diff --git a/runtime/include/mbaa_recomp/hle_input.h b/runtime/include/mbaa_recomp/hle_input.h
+index 98daa91..dda000e 100644
+--- a/runtime/include/mbaa_recomp/hle_input.h
++++ b/runtime/include/mbaa_recomp/hle_input.h
+@@ -56,6 +56,11 @@ void input_shutdown();
+ /// Polls GCController + keyboard/touch state once per frame before guest update.
+ void input_poll_platform();
+ 
++// Direct Play samples the local controller without publishing it to the guest.
++uint16_t input_direct_sample();
++void input_direct_pair(uint16_t p1, uint16_t p2);
++void input_direct_enable(bool enabled);
++
+ /// Returns true if a physical MFi/Bluetooth/USB GCController is currently connected.
+ [[nodiscard]] bool input_has_gc_controller();
+ 
+diff --git a/runtime/include/mbaa_recomp/runtime_engine.h b/runtime/include/mbaa_recomp/runtime_engine.h
+index 87f8f47..dd9c2d6 100644
+--- a/runtime/include/mbaa_recomp/runtime_engine.h
++++ b/runtime/include/mbaa_recomp/runtime_engine.h
+@@ -19,6 +19,8 @@
+ 
+ namespace mbaa_recomp {
+ 
++class DirectPlay;
++
+ class RuntimeEngine {
+ public:
+     RuntimeEngine();
+@@ -30,7 +32,8 @@ public:
+     /// Initializes guest arena, loads BYOC MBAA.exe sections from `assets_dir/MBAA.exe`,
+     /// binds `metal_layer` (CAMetalLayer*) to D3D9MetalBridge, and boots WinMain up to
+     /// the cooperative 60 Hz frame loop.
+-    bool init(const std::string& assets_dir, void* metal_layer, int width, int height);
++    bool init(const std::string& assets_dir, void* metal_layer, int width, int height,
++              DirectPlay* direct = nullptr);
+ 
+     /// Runs exactly one 60 Hz frame tick (Touch/GCController poll -> guest MainFrameUpdate
+     /// -> Metal EndScene/Present).
+diff --git a/runtime/src/direct_play.cpp b/runtime/src/direct_play.cpp
+new file mode 100644
+index 0000000..f75bced
+--- /dev/null
++++ b/runtime/src/direct_play.cpp
+@@ -0,0 +1,266 @@
++#include "mbaa_recomp/direct_play.h"
++
++#include <array>
++#include <chrono>
++#include <ctime>
++#include <random>
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#else
++#include <arpa/inet.h>
++#include <fcntl.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#endif
++
++namespace mbaa_recomp {
++namespace {
++#ifdef _WIN32
++using Socket = SOCKET;
++using AddrSize = int;
++constexpr Socket invalid = INVALID_SOCKET;
++void release(Socket s) { closesocket(s); }
++bool nonblocking(Socket s) { u_long on = 1; return ioctlsocket(s, FIONBIO, &on) == 0; }
++#else
++using Socket = int;
++using AddrSize = socklen_t;
++constexpr Socket invalid = -1;
++void release(Socket s) { close(s); }
++bool nonblocking(Socket s) { return fcntl(s, F_SETFL, O_NONBLOCK) == 0; }
++#endif
++using Clock = std::chrono::steady_clock;
++constexpr unsigned history = 16;
++constexpr unsigned slots = 64;
++constexpr uint32_t magic = 0x4d534401; // MSD, protocol version 1
++enum Kind : uint32_t { Hello = 1, Welcome, Ready, Input, Bye };
++// All words in network order. Each input message repeats the previous 15
++// samples so dropped packets are recovered even while a peer is stalled.
++using Packet = std::array<uint32_t, 7 + history>;
++struct Sample { uint32_t index = UINT32_MAX, signature = 0; uint16_t buttons = 0; };
++constexpr bool tail(uint32_t ip) { return (ip >> 22) == 0x191; } // 100.64.0.0/10
++static_assert(tail(0x64400000) && tail(0x647fffff) && !tail(0x64800000) && !tail(0x643fffff));
++bool local(uint32_t ip) {
++    return tail(ip) || (ip >> 24) == 10 || (ip >> 20) == 0xac1 ||
++           (ip >> 16) == 0xc0a8 || ip == 0x7f000001;
++}
++bool same(const sockaddr_in& a, const sockaddr_in& b) {
++    return a.sin_port == b.sin_port && a.sin_addr.s_addr == b.sin_addr.s_addr;
++}
++}
++
++struct DirectPlay::Impl {
++    Socket fd = invalid;
++    State state = State::Idle;
++    bool host = false;
++    sockaddr_in peer{};
++    uint16_t bound = 0;
++    uint32_t client = 0, server = 0, epoch = 0, frame = 0;
++    std::string error;
++    Clock::time_point last_rx{}, last_tx{}, progress{};
++    std::array<Sample, slots> mine{}, theirs{};
++
++    ~Impl() { if (fd != invalid) release(fd); }
++    bool fail(const char* reason) {
++        error = reason;
++        state = State::Failed;
++        if (fd != invalid) { release(fd); fd = invalid; }
++        return false;
++    }
++    bool open_socket(uint16_t port) {
++        fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++        if (fd == invalid || !nonblocking(fd)) return fail("Không mở được UDP.");
++        sockaddr_in addr{};
++        addr.sin_family = AF_INET;
++        addr.sin_port = htons(port);
++        AddrSize n = sizeof(addr);
++        if (bind(fd, reinterpret_cast<sockaddr*>(&addr), n) != 0 ||
++            getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &n) != 0)
++            return fail("Cổng UDP đang bận. Thử lại sau.");
++        bound = ntohs(addr.sin_port);
++        last_rx = progress = Clock::now();
++        return true;
++    }
++    void send_packet(Kind kind) {
++        if (fd == invalid || !peer.sin_port) return;
++        Packet p{magic, kind, client, server, epoch, frame, 0};
++        if (kind == Input) {
++            p[6] = mine[frame % slots].signature;
++            for (unsigned i = 0; i < history && i <= frame; ++i)
++                p[7+i] = mine[(frame-i) % slots].buttons;
++        }
++        for (auto& v : p) v = htonl(v);
++        sendto(fd, reinterpret_cast<const char*>(p.data()), sizeof(p), 0,
++               reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
++        last_tx = Clock::now();
++    }
++    void receive(const sockaddr_in& from, const Packet& p) {
++        if (p[0] != magic || !p[2] || !local(ntohl(from.sin_addr.s_addr))) return;
++        const auto kind = p[1];
++        if (state == State::Listening && kind == Hello && !p[3]) {
++            peer = from;
++            client = p[2];
++            epoch = static_cast<uint32_t>(std::time(nullptr));
++            state = State::Connecting;
++            last_rx = Clock::now();
++            send_packet(Welcome);
++            return;
++        }
++        if (!same(peer, from) || p[2] != client) return;
++        if (state == State::Connecting && !host && kind == Welcome && p[3] &&
++            p[4] >= 1609459200u && p[4] <= 2147483647u) {
++            server = p[3];
++            epoch = p[4];
++            state = State::Ready;
++            last_rx = progress = Clock::now();
++            send_packet(Ready);
++            return;
++        }
++        if (!server || p[3] != server || !epoch || p[4] != epoch) return;
++        if (kind == Bye) { fail("Đối thủ đã ngắt kết nối."); return; }
++        if (kind != Ready && kind != Input) return;
++        if (state == State::Connecting && host) {
++            state = State::Ready;
++            progress = Clock::now();
++            send_packet(Ready);
++        }
++        if (state != State::Ready && state != State::Playing) return;
++        last_rx = Clock::now();
++        if (kind == Ready) return;
++        const uint32_t f = p[5];
++        if (f > frame + delay + 1 || (frame > history && f < frame-history)) return;
++        for (unsigned i = 0; i < history && i <= f; ++i) {
++            if (p[7+i] > UINT16_MAX) return;
++            auto& sample = theirs[(f-i) % slots];
++            if (sample.index != f-i) sample = {f-i, 0, static_cast<uint16_t>(p[7+i])};
++        }
++        theirs[f % slots].signature = p[6];
++        if (mine[f % slots].index == f && mine[f % slots].signature != p[6])
++            fail("Lệch trạng thái trận. Kiểm tra dữ liệu và cài đặt game hai máy.");
++    }
++};
++
++DirectPlay::DirectPlay() : impl_(std::make_unique<Impl>()) {
++#ifdef _WIN32
++    WSADATA data{};
++    WSAStartup(MAKEWORD(2,2), &data);
++#endif
++}
++DirectPlay::~DirectPlay() {
++    stop();
++#ifdef _WIN32
++    WSACleanup();
++#endif
++}
++bool DirectPlay::host(uint16_t port) {
++    stop();
++    auto& s = *impl_;
++    if (!s.open_socket(port)) return false;
++    s.host = true;
++    s.server = std::random_device{}() | 1u;
++    s.state = State::Listening;
++    return true;
++}
++bool DirectPlay::join(const std::string& ip, uint16_t port) {
++    stop();
++    auto& s = *impl_;
++    s.peer.sin_family = AF_INET;
++    s.peer.sin_port = htons(port);
++    if (!port || inet_pton(AF_INET, ip.c_str(), &s.peer.sin_addr) != 1 ||
++        !local(ntohl(s.peer.sin_addr.s_addr))) return s.fail("Nhập IPv4 Tailscale hoặc LAN của Host.");
++    if (!s.open_socket(0)) return false;
++    s.client = std::random_device{}() | 1u;
++    s.state = State::Connecting;
++    s.send_packet(Hello);
++    return true;
++}
++void DirectPlay::poll() {
++    auto& s = *impl_;
++    if (s.fd == invalid) return;
++    for (int i = 0; i < 32; ++i) {
++        sockaddr_in from{};
++        AddrSize size = sizeof(from);
++        std::array<uint32_t, 8 + history> data{};
++        auto n = recvfrom(s.fd, reinterpret_cast<char*>(data.data()), sizeof(data), 0,
++                          reinterpret_cast<sockaddr*>(&from), &size);
++        if (n < 0) break;
++        if (n != sizeof(Packet)) continue;
++        Packet p{};
++        for (size_t j = 0; j < p.size(); ++j) p[j] = ntohl(data[j]);
++        s.receive(from, p);
++        if (s.fd == invalid) return;
++    }
++    const auto now = Clock::now();
++    if (s.state == State::Listening) return;
++    if (now-s.last_rx > std::chrono::seconds(30) ||
++        (s.state == State::Playing && now-s.progress > std::chrono::seconds(30))) {
++        s.fail("Hết thời gian chờ. Kiểm tra Tailscale và UDP 46318.");
++        return;
++    }
++    if (now-s.last_tx >= std::chrono::milliseconds(150)) {
++        if (s.state == State::Connecting) s.send_packet(s.host ? Welcome : Hello);
++        if (s.state == State::Ready) s.send_packet(Ready);
++    }
++}
++bool DirectPlay::next(uint16_t buttons, uint32_t signature, Pair& pair) {
++    poll();
++    auto& s = *impl_;
++    if (s.state != State::Ready && s.state != State::Playing) return false;
++    s.state = State::Playing;
++    const auto f = s.frame;
++    auto& sample = s.mine[f % slots];
++    if (sample.index != f) sample = {f, signature, buttons};
++    const auto& peer = s.theirs[f % slots];
++    if (peer.index == f && peer.signature && peer.signature != sample.signature)
++        return s.fail("Hai máy bị lệch trạng thái trận.");
++    s.send_packet(Input);
++    pair = {};
++    if (f < delay) {
++        if (s.theirs[0].index != 0) return false;
++    } else {
++        const auto idx = (f-delay) % slots;
++        if (s.theirs[idx].index != f-delay) return false;
++        auto a = s.mine[idx].buttons, b = s.theirs[idx].buttons;
++        pair = s.host ? Pair{a,b} : Pair{b,a};
++    }
++    ++s.frame;
++    s.progress = Clock::now();
++    return true;
++}
++void DirectPlay::stop() {
++    if (impl_->fd != invalid && impl_->epoch)
++        for (int i=0; i<3; ++i) impl_->send_packet(Bye);
++    if (impl_->fd != invalid) release(impl_->fd);
++    *impl_ = Impl{};
++}
++DirectPlay::State DirectPlay::state() const { return impl_->state; }
++bool DirectPlay::hosting() const { return impl_->host; }
++uint32_t DirectPlay::frame() const { return impl_->frame; }
++uint32_t DirectPlay::start_time() const { return impl_->epoch; }
++uint16_t DirectPlay::local_port() const { return impl_->bound; }
++const std::string& DirectPlay::error() const { return impl_->error; }
++std::string DirectPlay::local_ip(bool vpn) {
++#ifndef _WIN32
++    ifaddrs* list = nullptr;
++    if (getifaddrs(&list) != 0) return {};
++    std::string result;
++    for (auto* it = list; it; it = it->ifa_next) {
++        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET || !(it->ifa_flags & IFF_UP)) continue;
++        const auto addr = reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr;
++        const auto ip = ntohl(addr.s_addr);
++        if (!local(ip) || tail(ip) != vpn || (it->ifa_flags & IFF_LOOPBACK)) continue;
++        const std::string name(it->ifa_name);
++        if (vpn ? !name.starts_with("utun") : !name.starts_with("en")) continue;
++        char text[INET_ADDRSTRLEN]{};
++        if (inet_ntop(AF_INET, &addr, text, sizeof(text))) { result = text; break; }
++    }
++    freeifaddrs(list);
++    return result;
++#else
++    (void)vpn;
++    return {};
++#endif
++}
++} // namespace mbaa_recomp
+diff --git a/runtime/src/hle_crt.cpp b/runtime/src/hle_crt.cpp
+index 9ceabf8..bcda50b 100644
+--- a/runtime/src/hle_crt.cpp
++++ b/runtime/src/hle_crt.cpp
+@@ -23,6 +23,9 @@
+ 
+ namespace mbaa_recomp {
+ 
++static std::atomic<uint32_t> direct_time{0};
++void set_direct_game_time(uint32_t seconds) { direct_time.store(seconds); }
++
+ namespace {
+ 
+ // ---------------------------------------------------------------------------
+@@ -1614,7 +1617,9 @@ void hle_crt_004e1c97(CpuContext& ctx, GuestMemory& mem) {
+ // 0x004e1cfc: _time64(timer) [cdecl]
+ void hle_crt_004e1cfc(CpuContext& ctx, GuestMemory& mem) {
+     const uint32_t timer_va = ctx.arg32(mem, 0);
+-    const int64_t t = static_cast<int64_t>(std::time(nullptr));
++    // _time64 also seeds game randomness. Both players use the same session clock.
++    const uint32_t seconds = direct_time.load();
++    const int64_t t = seconds ? seconds : static_cast<int64_t>(std::time(nullptr));
+     if (timer_va != 0u) mem.w64(timer_va, static_cast<uint64_t>(t));
+     ctx.eax = static_cast<uint32_t>(static_cast<uint64_t>(t) & 0xFFFFFFFFu);
+     ctx.edx = static_cast<uint32_t>(static_cast<uint64_t>(t) >> 32);
+diff --git a/runtime/src/hle_input_ios.mm b/runtime/src/hle_input_ios.mm
+index 6207eb1..a76b7b0 100644
+--- a/runtime/src/hle_input_ios.mm
++++ b/runtime/src/hle_input_ios.mm
+@@ -71,6 +71,7 @@ struct InputState {
+     TouchInputState touch{};
+     std::array<CombinedPadSnapshot, 2> pads{};
+     std::atomic<bool> has_gc{false};
++    bool direct = false;
+     std::atomic<bool> initialized{false};
+ 
+     // Guest COM vtables and objects
+@@ -249,7 +250,7 @@ void di8_enum_devices(CpuContext& ctx, GuestMemory& mem) {
+     if (cb_va != 0u && (dev_type == kDI8DEVCLASS_GAMECTRL || dev_type == 0u)) {
+         const uint32_t inst_va = mem.guest_calloc(1u, 580u); // sizeof(DIDEVICEINSTANCEA) == 580
+         if (inst_va != 0u) {
+-            const int pad_count = g_input.has_gc.load(std::memory_order_relaxed) ? 2 : 1;
++            const int pad_count = (g_input.direct || g_input.has_gc.load(std::memory_order_relaxed)) ? 2 : 1;
+             for (int p = 0; p < pad_count; ++p) {
+                 if (p == 1 && !g_input.pads[1].connected) break;
+                 mem.zero_bytes(inst_va, 580u);
+@@ -593,7 +594,7 @@ void input_shutdown() {
+     g_input.has_gc.store(false, std::memory_order_relaxed);
+ }
+ 
+-void input_poll_platform() {
++static std::array<CombinedPadSnapshot,2> read_controllers() {
+     TouchInputState touch_copy;
+     {
+         std::lock_guard<std::mutex> lock(g_input.touch_mutex);
+@@ -620,8 +621,33 @@ void input_poll_platform() {
+ 
+     p2.buttons = expand_macros(p2.buttons);
+ 
+-    g_input.pads[0] = p1;
+-    g_input.pads[1] = p2;
++    return {p1,p2};
++}
++
++void input_poll_platform() {
++    g_input.pads = read_controllers();
++}
++
++uint16_t input_direct_sample() {
++    const auto pad = read_controllers()[0];
++    uint32_t bits = pad.buttons & ~kTouchPause;
++    if (pad.axis_x < -0.35f) bits |= kTouchLeft;
++    if (pad.axis_x >  0.35f) bits |= kTouchRight;
++    if (pad.axis_y < -0.35f) bits |= kTouchUp;
++    if (pad.axis_y >  0.35f) bits |= kTouchDown;
++    return static_cast<uint16_t>(bits);
++}
++
++void input_direct_pair(uint16_t p1, uint16_t p2) {
++    // The existing DirectInput shim maps digital directions to the full axes.
++    g_input.pads[0] = {expand_macros(p1 & ~kTouchPause), 0, 0, true};
++    g_input.pads[1] = {expand_macros(p2 & ~kTouchPause), 0, 0, true};
++}
++
++void input_direct_enable(bool enabled) {
++    g_input.direct = enabled;
++    if (enabled) input_direct_pair(0,0);
++    else g_input.pads = {};
+ }
+ 
+ bool input_has_gc_controller() {
+diff --git a/runtime/src/runtime_engine.mm b/runtime/src/runtime_engine.mm
+index 1e79d1b..846f837 100644
+--- a/runtime/src/runtime_engine.mm
++++ b/runtime/src/runtime_engine.mm
+@@ -5,6 +5,7 @@ extern "C" void* objc_autoreleasePoolPush(void);
+ extern "C" void  objc_autoreleasePoolPop(void* pool);
+ 
+ #include "mbaa_recomp/runtime_engine.h"
++#include "mbaa_recomp/direct_play.h"
+ #include "mbaa_recomp/d3d9_shim.h"
+ #include "mbaa_recomp/dispatch.h"
+ #include "mbaa_recomp/hle_audio.h"
+@@ -114,6 +115,7 @@ struct RuntimeEngine::Impl {
+     void* guest_frame_pool = nullptr;
+ 
+     D3D9MetalBridge d3d_bridge;
++    DirectPlay* direct = nullptr; // owned by the view controller, main thread only
+     bool d3d_initialized = false;
+ };
+ 
+@@ -128,7 +130,8 @@ RuntimeEngine::~RuntimeEngine() {
+     }
+ }
+ 
+-bool RuntimeEngine::init(const std::string& assets_dir, void* metal_layer, int width, int height) {
++bool RuntimeEngine::init(const std::string& assets_dir, void* metal_layer, int width, int height,
++                         DirectPlay* direct) {
+     shutdown();
+ 
+     impl_->assets_dir = assets_dir;
+@@ -196,6 +199,9 @@ bool RuntimeEngine::init(const std::string& assets_dir, void* metal_layer, int w
+     // MBAACC native client coordinate space is 640x480 unless configured otherwise.
+     hle_win32_init(assets_dir, 640u, 480u);
+     hle_win32_log("RuntimeEngine::init PE loaded (%s), starting guest thread", exe_path.c_str());
++    impl_->direct = direct;
++    set_direct_game_time(direct ? direct->start_time() : 0);
++    input_direct_enable(direct != nullptr);
+     input_init();
+     audio_init();
+ 
+@@ -327,9 +333,6 @@ void RuntimeEngine::step_frame() {
+     }
+ 
+     @autoreleasepool {
+-        input_poll_platform();
+-        audio_update_streams();
+-
+         Impl* impl_ptr = impl_.get();
+         auto guest_done = [impl_ptr]() {
+             return impl_ptr->phase == Impl::StepPhase::GuestYielded ||
+@@ -372,6 +375,33 @@ void RuntimeEngine::step_frame() {
+             }
+         }
+ 
++        // The guest must be asleep before updating either pad or reading game state.
++        // Do not consume a network frame on a pending Metal/guest completion.
++        if (impl_->direct && impl_->direct->state() == DirectPlay::State::Idle) {
++            impl_->direct = nullptr;
++            input_direct_enable(false);
++            set_direct_game_time(0);
++        }
++        if (auto* link = impl_->direct) {
++            const auto& mem = impl_->mem;
++            uint32_t sig = 2166136261u;
++            auto mix = [&](uint32_t addr) { sig = (sig ^ mem.r32(addr)) * 16777619u; };
++            mix(0x0055d1d0u); // mode
++            mix(0x0054eee8u); // battle flag
++            if (mem.r32(0x0054eee8u) == 1) {
++                // Character, moon, stage, RNG and battle counters at the same tick.
++                for (uint32_t addr : {0x74d8fcu,0x74d900u,0x74d904u,0x74d920u,0x74d924u,
++                                      0x74d928u,0x74fd98u,0x563778u,0x56377cu,0x564068u,
++                                      0x562a3cu,0x562a40u,0x564b14u,0x564b18u}) mix(addr);
++            }
++            DirectPlay::Pair pair;
++            if (!link->next(input_direct_sample(), sig | 1u, pair)) return;
++            set_direct_game_time(link->start_time() + (link->frame()-1)/60);
++            input_direct_pair(pair.p1, pair.p2);
++        } else {
++            input_poll_platform();
++        }
++        audio_update_streams();
+         if (impl_->d3d_initialized) {
+             impl_->d3d_bridge.begin_frame();
+         }
+@@ -452,6 +482,8 @@ void RuntimeEngine::shutdown() {
+ 
+         audio_shutdown();
+         input_shutdown();
++        impl_->direct = nullptr;
++        set_direct_game_time(0);
+         hle_win32_register_d3d_handler(nullptr);
+         if (D3D9MetalBridge::active() == &impl_->d3d_bridge) {
+             D3D9MetalBridge::set_active(nullptr);
+diff --git a/tests/direct_play_test.cpp b/tests/direct_play_test.cpp
+new file mode 100644
+index 0000000..be5a691
+--- /dev/null
++++ b/tests/direct_play_test.cpp
+@@ -0,0 +1,60 @@
++#include "mbaa_recomp/direct_play.h"
++#include <cassert>
++#include <chrono>
++#include <cstdio>
++#include <thread>
++using mbaa_recomp::DirectPlay;
++using State = DirectPlay::State;
++
++static void connect_pair(DirectPlay& a, DirectPlay& b) {
++    assert(a.host(0));
++    assert(b.join("127.0.0.1", a.local_port()));
++    const auto start = std::chrono::steady_clock::now();
++    while (a.state() != State::Ready || b.state() != State::Ready) {
++        a.poll(); b.poll();
++        assert(std::chrono::steady_clock::now()-start < std::chrono::seconds(3));
++        std::this_thread::yield();
++    }
++    assert(a.hosting() && !b.hosting());
++    assert(a.start_time() && a.start_time() == b.start_time());
++}
++
++int main() {
++    DirectPlay a, b;
++    assert(!b.join("bad-ip"));
++    assert(!b.join("8.8.8.8"));
++    assert(!b.join("100.128.0.1"));
++    assert(!b.join("100.63.255.255"));
++    assert(a.host(0));
++    const auto port = a.local_port();
++    assert(!b.host(port));
++    a.stop();
++    assert(b.host(port));
++    b.stop();
++    connect_pair(a,b);
++    auto tick = [](DirectPlay& p) {
++        const auto f = p.frame();
++        auto pad = [](uint32_t n, bool host) { return uint16_t(n * (host ? 13 : 17) + (host ? 1 : 2)); };
++        DirectPlay::Pair pair;
++        if (p.next(pad(f,p.hosting()), f+1, pair)) {
++            assert(pair.p1 == (f < p.delay ? 0 : pad(f-p.delay,true)));
++            assert(pair.p2 == (f < p.delay ? 0 : pad(f-p.delay,false)));
++        }
++        assert(p.state() == State::Playing);
++    };
++    for (int i = 0; i < 100000 && (a.frame()<5000 || b.frame()<5000); ++i) {
++        if (i%7 != 0) tick(a);
++        if (i%9 != 0) tick(b);
++    }
++    assert(a.frame()>=5000 && b.frame()>=5000);
++    b.stop();
++    for (int i=0; i<10000 && a.state()!=State::Failed; ++i) a.poll();
++    assert(a.state()==State::Failed);
++    connect_pair(a,b);
++    DirectPlay::Pair pair;
++    for (int i=0; i<10000 && a.state()!=State::Failed && b.state()!=State::Failed; ++i) {
++        a.next(0,1,pair); b.next(0,2,pair);
++    }
++    assert(a.state()==State::Failed || b.state()==State::Failed);
++    std::puts("PASS: address validation, UDP port reuse, handshake, 5000 paired frames, disconnect, reconnect, desync");
++}

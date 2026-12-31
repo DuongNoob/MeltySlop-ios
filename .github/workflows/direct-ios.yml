@@ -1,0 +1,72 @@
+name: MBAACC Direct 1.0.8 (offline base)
+on:
+  push:
+    branches: [direct-online-1.0.8]
+    paths:
+      - '.github/workflows/direct-ios.yml'
+      - '.github/workflows/direct-play.patch'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  direct:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Get Direct Play changes
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/direct-play.patch
+          sparse-checkout-cone-mode: false
+      - name: Get the offline release sources (tag 1)
+        uses: actions/checkout@v4
+        with:
+          ref: 270ef793d518780b6a56eb2f6fc3a8893c418089
+          path: offline
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - name: Apply the Direct Play changes to the offline project
+        working-directory: offline
+        run: |
+          git apply --check --directory=.github/workflows ../.github/workflows/direct-play.patch
+          git apply --directory=.github/workflows ../.github/workflows/direct-play.patch
+          git status --short
+      - name: Test P1 and P2 on loopback
+        working-directory: offline/.github/workflows
+        run: |
+          xcrun clang++ -std=c++20 -Wall -Wextra -Iruntime/include runtime/src/direct_play.cpp tests/direct_play_test.cpp -o "$RUNNER_TEMP/test-direct"
+          "$RUNNER_TEMP/test-direct"
+      - name: Build unsigned iPhone and iPad app
+        working-directory: offline/.github/workflows
+        run: |
+          set -eo pipefail
+          command -v xcodegen || brew install xcodegen
+          export OUT_DIR="$GITHUB_WORKSPACE/dist"
+          export OUT_IPA="$OUT_DIR/MBAACC-Direct-1.0.8-unsigned.ipa"
+          mkdir -p "$OUT_DIR"
+          bash ios/build_unsigned_ipa.sh 2>&1 | tee "$OUT_DIR/xcodebuild.log"
+          unzip -tq "$OUT_IPA"
+          unzip -p "$OUT_IPA" Payload/MBAACC.app/Info.plist | plutil -p -
+          cd "$OUT_DIR"
+          shasum -a 256 *.ipa | tee SHA256.txt
+      - name: Save unsigned test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: MBAACC-Direct-1.0.8
+          path: |
+            dist/MBAACC-Direct-1.0.8-unsigned.ipa
+            dist/SHA256.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Save log if build failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Direct-Xcode-log
+          path: dist/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 3
